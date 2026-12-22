@@ -1395,6 +1395,91 @@ window.FixFlow = window.FixFlow || {};
       .catch((err) => console.warn('FixFlow Supabase feature_flags upsert error:', err));
   }
 
+  function serviceToRow(srv) {
+    return {
+      id: srv.id,
+      title: srv.name || '',
+      category: srv.category || '',
+      description: srv.description || '',
+      price: Number(srv.price) || 0,
+      original_price: Number(srv.originalPrice) || Math.round((Number(srv.price) || 0) * 1.25),
+      duration: srv.duration || '60 mins',
+      badge: srv.badge ?? null,
+      rating: Number(srv.rating) || 4.8,
+      image_url: srv.image || VERIFIED_IMAGES.ac,
+      is_active: srv.active !== false,
+      created_at: srv.createdAt || new Date().toISOString(),
+    };
+  }
+
+  function rowToService(row, existing) {
+    return {
+      ...(existing || {}),
+      id: row.id,
+      name: row.title ?? existing?.name ?? '',
+      category: row.category ?? existing?.category ?? CATEGORIES[0],
+      description: row.description ?? existing?.description ?? '',
+      price: Number(row.price) || 0,
+      originalPrice: Number(row.original_price) || existing?.originalPrice || Math.round((Number(row.price) || 0) * 1.25),
+      duration: row.duration ?? existing?.duration ?? '60 mins',
+      badge: row.badge !== undefined ? row.badge : existing?.badge ?? null,
+      rating: Number(row.rating) || existing?.rating || 4.8,
+      reviewsCount: existing?.reviewsCount ?? 1,
+      image: row.image_url ?? existing?.image ?? VERIFIED_IMAGES.ac,
+      active: row.is_active !== false,
+      createdAt: row.created_at ?? existing?.createdAt ?? new Date().toISOString(),
+      highlights: Array.isArray(existing?.highlights) && existing.highlights.length
+        ? existing.highlights
+        : [
+            'Background-verified FixFlow specialist',
+            'Standard tools & safety kit included',
+            '30-day post-service warranty',
+          ],
+      addOns: Array.isArray(existing?.addOns) ? existing.addOns : [],
+    };
+  }
+
+  function upsertServiceRemote(srv) {
+    const sb = getSupabase();
+    if (!sb || !srv || !srv.id) return;
+    sb.from('services')
+      .upsert(serviceToRow(srv), { onConflict: 'id' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase services upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase services upsert error:', err));
+  }
+
+  function deleteServiceRemote(serviceId) {
+    const sb = getSupabase();
+    if (!sb || !serviceId) return;
+    sb.from('services')
+      .delete()
+      .eq('id', serviceId)
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase services delete failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase services delete error:', err));
+  }
+
+  function upsertProfileRemote(user) {
+    const sb = getSupabase();
+    if (!sb || !user || !user.id) return;
+    const row = {
+      id: user.id,
+      name: user.name || '',
+      email: (user.email || '').trim().toLowerCase(),
+      phone: user.phone || '',
+      role: user.role || 'client',
+    };
+    sb.from('profiles')
+      .upsert(row, { onConflict: 'id' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase profiles upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase profiles upsert error:', err));
+  }
+
   function insertAuditLogRemote(entry) {
     const sb = getSupabase();
     if (!sb || !entry || !entry.id) return;
@@ -1548,6 +1633,21 @@ window.FixFlow = window.FixFlow || {};
           changed = true;
         }
       }
+    } else if (table === 'services') {
+      if (!Array.isArray(state.services)) state.services = [];
+      if (eventType === 'DELETE' && oldRow?.id) {
+        const idx = state.services.findIndex((s) => s.id === oldRow.id);
+        if (idx !== -1) {
+          state.services.splice(idx, 1);
+          changed = true;
+        }
+      } else if (row?.id) {
+        const idx = state.services.findIndex((s) => s.id === row.id);
+        const mapped = rowToService(row, idx !== -1 ? state.services[idx] : null);
+        if (idx !== -1) state.services[idx] = mapped;
+        else state.services.unshift(mapped);
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -1559,7 +1659,7 @@ window.FixFlow = window.FixFlow || {};
     const sb = getSupabase();
     if (!sb || typeof sb.channel !== 'function' || realtimeChannel) return;
     try {
-      const tables = ['bookings', 'tickets', 'messages', 'feature_flags', 'audit_logs'];
+      const tables = ['bookings', 'tickets', 'messages', 'feature_flags', 'audit_logs', 'services'];
       let channel = sb.channel('fixflow-realtime');
       tables.forEach((table) => {
         channel = channel.on(
@@ -1585,12 +1685,14 @@ window.FixFlow = window.FixFlow || {};
     let anyChanged = false;
 
     try {
-      const [flagsRes, bookingsRes, ticketsRes, messagesRes, logsRes] = await Promise.allSettled([
+      const [flagsRes, bookingsRes, ticketsRes, messagesRes, logsRes, servicesRes, profilesRes] = await Promise.allSettled([
         sb.from('feature_flags').select('*'),
         sb.from('bookings').select('*').order('created_at', { ascending: false }),
         sb.from('tickets').select('*').order('created_at', { ascending: false }),
         sb.from('messages').select('*').order('created_at', { ascending: true }),
         sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(MAX_AUDIT_LOGS),
+        sb.from('services').select('*').order('created_at', { ascending: false }),
+        sb.from('profiles').select('*'),
       ]);
 
       // feature_flags
@@ -1724,6 +1826,55 @@ window.FixFlow = window.FixFlow || {};
         }
       } else if (logsRes.status === 'fulfilled' && logsRes.value.error) {
         console.warn('FixFlow Supabase audit_logs fetch failed:', logsRes.value.error.message);
+      }
+
+      // services
+      if (servicesRes.status === 'fulfilled' && !servicesRes.value.error) {
+        const rows = servicesRes.value.data || [];
+        if (rows.length > 0) {
+          const seedById = new Map((seed.services || []).map((s) => [s.id, s]));
+          const byId = new Map((state.services || []).map((s) => [s.id, s]));
+          state.services = rows.map((row) => rowToService(row, byId.get(row.id) || seedById.get(row.id) || null));
+          anyChanged = true;
+        } else {
+          await seedTableIfEmpty(sb, 'services', seed.services.map(serviceToRow), 'id');
+        }
+      } else if (servicesRes.status === 'fulfilled' && servicesRes.value.error) {
+        console.warn('FixFlow Supabase services fetch failed:', servicesRes.value.error.message);
+      }
+
+      // profiles (merge newly registered client profiles so they can sign in on any device)
+      if (profilesRes.status === 'fulfilled' && !profilesRes.value.error) {
+        const rows = profilesRes.value.data || [];
+        if (rows.length > 0) {
+          if (!Array.isArray(state.users)) state.users = [];
+          rows.forEach((row) => {
+            if (!row || row.role !== 'client' || !row.email) return;
+            const cleanEmail = String(row.email).trim().toLowerCase();
+            if (state.users.some((u) => u.id === row.id || (u.email || '').toLowerCase() === cleanEmail)) return;
+            const name = row.name || cleanEmail.split('@')[0] || 'Client';
+            const initials = name
+              .trim()
+              .split(/\s+/)
+              .map((w) => w[0])
+              .join('')
+              .toUpperCase()
+              .slice(0, 2) || 'CL';
+            state.users.push({
+              id: row.id,
+              name,
+              email: cleanEmail,
+              password: '',
+              role: 'client',
+              phone: row.phone || '',
+              avatarInitials: initials,
+              fromRemote: true,
+            });
+            anyChanged = true;
+          });
+        }
+      } else if (profilesRes.status === 'fulfilled' && profilesRes.value.error) {
+        console.warn('FixFlow Supabase profiles fetch failed:', profilesRes.value.error.message);
       }
 
       if (anyChanged) {
@@ -1941,6 +2092,7 @@ window.FixFlow = window.FixFlow || {};
         avatarInitials: initials,
       };
       state.users.push(newUser);
+      upsertProfileRemote(newUser);
       logEvent({
         role: 'client',
         actor: newUser.name,
@@ -2376,6 +2528,7 @@ window.FixFlow = window.FixFlow || {};
             ],
       };
       state.services.unshift(srv);
+      upsertServiceRemote(srv);
       logEvent({
         role: actorUser?.role || 'admin',
         actor: actorUser?.name || 'Admin',
@@ -2399,6 +2552,7 @@ window.FixFlow = window.FixFlow || {};
           srv.originalPrice = Math.round(srv.price * 1.25);
         }
       }
+      upsertServiceRemote(srv);
       logEvent({
         role: actorUser?.role || 'admin',
         actor: actorUser?.name || 'Admin',
@@ -2415,6 +2569,7 @@ window.FixFlow = window.FixFlow || {};
       const srv = state.services.find((s) => s.id === serviceId);
       if (!srv) return;
       srv.active = !srv.active;
+      upsertServiceRemote(srv);
       logEvent({
         role: actorUser?.role || 'admin',
         actor: actorUser?.name || 'Admin',
@@ -2430,6 +2585,7 @@ window.FixFlow = window.FixFlow || {};
       const idx = state.services.findIndex((s) => s.id === serviceId);
       if (idx === -1) return;
       const [removed] = state.services.splice(idx, 1);
+      deleteServiceRemote(removed.id);
       logEvent({
         role: actorUser?.role || 'admin',
         actor: actorUser?.name || 'Admin',

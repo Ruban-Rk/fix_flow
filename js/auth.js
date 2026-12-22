@@ -80,7 +80,9 @@ window.FixFlow = window.FixFlow || {};
         return { ok: false, error: 'Please enter both email and password.' };
       }
       const user = State.get().users.find(
-        (u) => u.email.toLowerCase() === cleanEmail && u.password === cleanPwd
+        (u) =>
+          u.email.toLowerCase() === cleanEmail &&
+          (u.password === cleanPwd || (u.fromRemote && u.role === 'client' && !u.password && cleanPwd.length >= 4))
       );
       if (!user) {
         State.recordEvent({
