@@ -1,6 +1,6 @@
 /**
- * FixFlow — Production Auth, Forgot Password, Dynamic Technician KYC Wizard,
- * Separate Company Staff Portal & Role Switcher Badge
+ * FixFlow — Production Auth, Inline Email OTP Verification, Dynamic Technician KYC Wizard,
+ * Separate Tech Sign-In (FF-TECH-XXXX), Company Staff Portal & Role Switcher Badge
  */
 window.FixFlow = window.FixFlow || {};
 
@@ -36,6 +36,7 @@ window.FixFlow = window.FixFlow || {};
       subtitle: 'Field queue, OTP & payouts',
       email: 'tech@fixflow.in',
       password: 'tech123',
+      techCode: 'FF-TECH-0001',
       icon: 'wrench',
       accent: 'from-emerald-600 to-cyan-600',
       ring: 'hover:border-emerald-400 hover:bg-emerald-50/60',
@@ -74,16 +75,32 @@ window.FixFlow = window.FixFlow || {};
   const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
   const EMAIL_REDIRECT_URL = 'https://ruban-rk.github.io/fix_flow/';
 
-  let authTab = 'login'; // 'login' | 'signup' | 'forgot' | 'staff'
+  // View state
+  let authTab = 'login'; // 'login' | 'tech-login' | 'signup' | 'forgot' | 'tech-forgot' | 'tech-created' | 'staff'
   let signupRole = 'client'; // 'client' | 'technician'
   let clientContactMode = 'email'; // 'email' | 'phone'
+
+  // Client OTP state
   let clientOtpSent = false;
   let clientOtpVerified = false;
-  let clientOtpCode = '';
+  let clientOtpCode = ''; // Demo fallback code for Phone OTP only
+  let clientPendingOtpEmail = '';
+
+  // Technician Onboarding Step 1 Email & Phone OTP state
   let techStep = 1; // 1 | 2 | 3
+  let techEmailOtpSent = false;
+  let techEmailOtpVerified = false;
+  let techPendingOtpEmail = '';
   let techOtpSent = false;
   let techOtpVerified = false;
   let techOtpCode = '';
+
+  // Newly registered technician confirmation screen data
+  let createdTechInfo = null; // { techCode, email, name, user }
+
+  // Tech Sign-In state
+  let techLoginForm = { techCode: '', email: '', password: '' };
+
   let demoExpanded = false;
   let lastError = '';
   let lastSuccess = '';
@@ -99,6 +116,7 @@ window.FixFlow = window.FixFlow || {};
       // Step 1
       name: '',
       email: '',
+      emailOtpInput: '',
       phone: '',
       otpInput: '',
       password: '',
@@ -171,6 +189,14 @@ window.FixFlow = window.FixFlow || {};
     return String(val || '').replace(/\D/g, '');
   }
 
+  function normalizeEmail(val) {
+    return String(val || '').trim().toLowerCase();
+  }
+
+  function normalizeTechCode(val) {
+    return String(val || '').trim().toUpperCase();
+  }
+
   function setStatusMessage({ error = '', success = '' }) {
     lastError = error;
     lastSuccess = success;
@@ -219,7 +245,9 @@ window.FixFlow = window.FixFlow || {};
 
   async function trySupabaseEmailOtp(email) {
     const sb = getSupabase();
-    if (!sb?.auth || typeof sb.auth.signInWithOtp !== 'function') return { sent: false };
+    if (!sb?.auth || typeof sb.auth.signInWithOtp !== 'function') {
+      return { sent: false, error: 'Email OTP service is unavailable right now.' };
+    }
     try {
       const { error } = await sb.auth.signInWithOtp({
         email,
@@ -232,11 +260,31 @@ window.FixFlow = window.FixFlow || {};
     }
   }
 
+  async function trySupabaseVerifyEmailOtp(email, token) {
+    const sb = getSupabase();
+    if (!sb?.auth || typeof sb.auth.verifyOtp !== 'function') {
+      return { ok: false, error: 'Invalid or expired OTP for this email.' };
+    }
+    try {
+      const { data, error } = await sb.auth.verifyOtp({
+        email,
+        token,
+        type: 'email',
+      });
+      if (error || !data) {
+        return { ok: false, error: 'Invalid or expired OTP for this email.' };
+      }
+      return { ok: true, user: data.user || null };
+    } catch {
+      return { ok: false, error: 'Invalid or expired OTP for this email.' };
+    }
+  }
+
   function resolveLocalUser(cleanEmail, cleanPwd) {
     const { State } = window.FixFlow;
     return State.get().users.find(
       (u) =>
-        (u.email || '').toLowerCase() === cleanEmail &&
+        normalizeEmail(u.email) === cleanEmail &&
         (u.password === cleanPwd ||
           (u.fromRemote && ['client', 'technician'].includes(u.role) && !u.password && cleanPwd.length >= 4))
     );
@@ -245,7 +293,7 @@ window.FixFlow = window.FixFlow || {};
   function resolveUserAfterSupabaseAuth(sbUser, cleanEmail, cleanPwd) {
     const { State } = window.FixFlow;
     const users = State.get().users;
-    let user = users.find((u) => u.id === sbUser.id || (u.email || '').toLowerCase() === cleanEmail);
+    let user = users.find((u) => u.id === sbUser.id || normalizeEmail(u.email) === cleanEmail);
     if (!user) {
       const metaRole = sbUser.user_metadata?.role || 'client';
       const name = sbUser.user_metadata?.name || cleanEmail.split('@')[0] || 'User';
@@ -264,11 +312,59 @@ window.FixFlow = window.FixFlow || {};
     return user;
   }
 
+  function getTechCodeForUser(user) {
+    if (!user) return '';
+    if (user.techCode) return normalizeTechCode(user.techCode);
+    const { State } = window.FixFlow;
+    const tech = (State.get().technicians || []).find(
+      (t) => t.id === user.techId || normalizeEmail(t.email) === normalizeEmail(user.email)
+    );
+    if (tech?.techCode) return normalizeTechCode(tech.techCode);
+    if (normalizeEmail(user.email) === 'tech@fixflow.in') return 'FF-TECH-0001';
+    return '';
+  }
+
+  async function findRegisteredAccount(email, role) {
+    const { State } = window.FixFlow;
+    const cleanEmail = normalizeEmail(email);
+    const localMatch = (State.get().users || []).find(
+      (u) => normalizeEmail(u.email) === cleanEmail && (!role || u.role === role)
+    );
+    if (localMatch) return localMatch;
+
+    const sb = getSupabase();
+    if (!sb || typeof sb.from !== 'function') return null;
+    try {
+      const { data, error } = await sb
+        .from('profiles')
+        .select('*')
+        .ilike('email', cleanEmail);
+      if (error || !Array.isArray(data) || !data.length) return null;
+      const row = data.find((r) => !role || r.role === role);
+      if (!row) return null;
+      return {
+        id: row.id,
+        name: row.name || cleanEmail.split('@')[0],
+        email: normalizeEmail(row.email),
+        role: row.role,
+        techId: row.technician_id || row.id,
+        techCode: row.technician_id ? normalizeTechCode(row.technician_id) : '',
+        fromRemote: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   function validateTechStep(step) {
     const f = techForm;
     if (step === 1) {
       if (!f.name.trim()) return 'Please enter your full name.';
-      if (!f.email.trim() || !f.email.includes('@')) return 'Please enter a valid email address.';
+      const cleanEmail = normalizeEmail(f.email);
+      if (!cleanEmail || !cleanEmail.includes('@')) return 'Please enter a valid email address.';
+      if (!techEmailOtpVerified || techPendingOtpEmail !== cleanEmail) {
+        return 'Please verify your email address via OTP to continue.';
+      }
       const phoneDigits = cleanDigits(f.phone);
       if (phoneDigits.length !== 10) return 'Enter a valid 10-digit mobile number.';
       if (!techOtpVerified) return 'Please verify your mobile number via OTP to continue.';
@@ -291,7 +387,6 @@ window.FixFlow = window.FixFlow || {};
       if (!f.toolKitPhotoName) return 'Please attach a Basic Tool Kit photo.';
       if (!f.bgCheckConsent) return 'Background Check / Police Verification consent is required.';
 
-      // Conditional specialty proof validation (ONLY for checked specialties)
       if (f.specialties.includes('Electrical')) {
         if (!f.electrical.licenseNumber.trim() && !f.electrical.certFileName) {
           return 'Electrical: Provide Wireman/ITI License number or upload certificate.';
@@ -379,7 +474,7 @@ window.FixFlow = window.FixFlow || {};
     // Synchronous local/demo login preserved for backward compatibility
     login(email, password) {
       const { State } = window.FixFlow;
-      const cleanEmail = (email || '').trim().toLowerCase();
+      const cleanEmail = normalizeEmail(email);
       const cleanPwd = password || '';
 
       if (!cleanEmail || !cleanPwd) {
@@ -549,6 +644,9 @@ window.FixFlow = window.FixFlow || {};
       clientContactMode = mode === 'phone' ? 'phone' : 'email';
       clientOtpSent = false;
       clientOtpVerified = false;
+      clientOtpCode = '';
+      clientPendingOtpEmail = '';
+      clientForm.otpInput = '';
       lastError = '';
       lastSuccess = '';
       window.FixFlow.App.render();
@@ -559,23 +657,61 @@ window.FixFlow = window.FixFlow || {};
       window.FixFlow.App.render();
     },
 
-    togglePassword() {
+    togglePassword(inputId = 'login-password', btnId = 'toggle-pwd-btn') {
       showPassword = !showPassword;
-      const inp = document.getElementById('login-password');
+      const inp = document.getElementById(inputId);
       if (inp) inp.type = showPassword ? 'text' : 'password';
-      const iconBtn = document.getElementById('toggle-pwd-btn');
+      const iconBtn = document.getElementById(btnId);
       if (iconBtn) {
         iconBtn.innerHTML = `<i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>`;
         window.lucide?.createIcons();
       }
     },
 
+    copyTechCode(code) {
+      try {
+        navigator.clipboard?.writeText(code);
+      } catch {}
+      window.FixFlow.App.showToast(`Copied ${code}!`, 'success');
+    },
+
+    enterCreatedTechPortal() {
+      if (!createdTechInfo?.user) return;
+      window.FixFlow.State.setSession(createdTechInfo.user);
+      createdTechInfo = null;
+      window.FixFlow.App.render();
+    },
+
     // --- Client Form Helpers ---
     updateClientField(field, value) {
-      if ((field === 'email' || field === 'phone') && clientForm[field] !== value) {
-        clientOtpSent = false;
-        clientOtpVerified = false;
-        clientOtpCode = '';
+      if (field === 'email') {
+        const hadOtpState = clientOtpSent || clientOtpVerified || Boolean(clientPendingOtpEmail);
+        clientForm.email = value;
+        if (hadOtpState && normalizeEmail(value) !== clientPendingOtpEmail) {
+          clientPendingOtpEmail = '';
+          clientOtpSent = false;
+          clientOtpVerified = false;
+          clientOtpCode = '';
+          clientForm.otpInput = '';
+          lastError = '';
+          lastSuccess = '';
+          window.FixFlow.App.render();
+        }
+        return;
+      }
+      if (field === 'phone') {
+        const hadOtpState = clientOtpSent || clientOtpVerified;
+        clientForm.phone = value;
+        if (hadOtpState) {
+          clientOtpSent = false;
+          clientOtpVerified = false;
+          clientOtpCode = '';
+          clientForm.otpInput = '';
+          lastError = '';
+          lastSuccess = '';
+          window.FixFlow.App.render();
+        }
+        return;
       }
       clientForm[field] = value;
     },
@@ -583,22 +719,23 @@ window.FixFlow = window.FixFlow || {};
     async sendClientOtp() {
       const { App } = window.FixFlow;
       if (clientContactMode === 'email') {
-        const email = (clientForm.email || '').trim().toLowerCase();
+        const email = normalizeEmail(clientForm.email);
         if (!email || !email.includes('@')) {
           setStatusMessage({ error: 'Enter a valid email address first.' });
           return;
         }
         const res = await trySupabaseEmailOtp(email);
+        clientPendingOtpEmail = email;
         clientOtpSent = true;
         clientOtpVerified = false;
+        clientOtpCode = '';
+        clientForm.otpInput = '';
         if (res.sent) {
-          clientOtpCode = '';
-          setStatusMessage({ success: `Verification link / OTP sent to ${email}. Click Verify OTP or confirm below after verifying.` });
-          App.showToast('Email verification sent via Supabase Auth', 'success');
+          setStatusMessage({ success: `OTP sent to ${email}. Enter the 6-digit code below.` });
+          App.showToast(`OTP sent to ${email}`, 'success');
         } else {
-          clientOtpCode = generate6DigitOtp();
-          setStatusMessage({ success: `Email OTP ready (demo fallback code: ${clientOtpCode}). Enter it below to verify.` });
-          App.showToast(`OTP code generated: ${clientOtpCode}`, 'info');
+          setStatusMessage({ error: res.error || `Unable to send OTP to ${email}.` });
+          App.showToast('Failed to send OTP email', 'warning');
         }
         App.render();
       } else {
@@ -610,39 +747,97 @@ window.FixFlow = window.FixFlow || {};
         clientOtpCode = generate6DigitOtp();
         clientOtpSent = true;
         clientOtpVerified = false;
-        setStatusMessage({ success: `6-digit OTP sent to +91 ${digits} (SMS demo code: ${clientOtpCode}).` });
+        clientForm.otpInput = '';
+        setStatusMessage({ success: `OTP sent to +91 ${digits}. Enter the 6-digit code below (SMS demo code: ${clientOtpCode}).` });
         App.showToast(`OTP sent! Demo code: ${clientOtpCode}`, 'info');
         App.render();
       }
     },
 
-    verifyClientOtp() {
+    async verifyClientOtp() {
       const { App } = window.FixFlow;
       if (!clientOtpSent) {
-        setStatusMessage({ error: clientContactMode === 'email' ? 'Click Verify first to send your verification email.' : 'Click Send OTP first.' });
+        setStatusMessage({ error: 'Click Send OTP first.' });
         return;
       }
-      if (clientContactMode === 'email' && !clientOtpCode) {
-        // Supabase sent a magic/verification link or OTP; allow confirmation
+      const entered = (clientForm.otpInput || '').trim();
+      if (clientContactMode === 'email') {
+        const currentEmail = normalizeEmail(clientForm.email);
+        if (!clientPendingOtpEmail || currentEmail !== clientPendingOtpEmail) {
+          clientPendingOtpEmail = '';
+          clientOtpSent = false;
+          clientOtpVerified = false;
+          clientForm.otpInput = '';
+          setStatusMessage({ error: 'Email changed. Please click Send OTP again.' });
+          App.render();
+          return;
+        }
+        if (entered.length !== 6) {
+          setStatusMessage({ error: 'Enter the 6-digit OTP sent to your email.' });
+          return;
+        }
+        const res = await trySupabaseVerifyEmailOtp(clientPendingOtpEmail, entered);
+        if (!res.ok) {
+          clientOtpVerified = false;
+          setStatusMessage({ error: 'Invalid or expired OTP for this email.' });
+          App.showToast('Invalid or expired OTP', 'error');
+          App.render();
+          return;
+        }
         clientOtpVerified = true;
-        setStatusMessage({ success: 'Email verified! You can now create your account.' });
-        App.showToast('Email verified!', 'success');
+        setStatusMessage({ success: `✓ Email verified for ${clientPendingOtpEmail}!` });
+        App.showToast('Email Verified!', 'success');
         App.render();
         return;
       }
-      if (clientForm.otpInput.trim() !== clientOtpCode) {
+
+      // Phone OTP mode
+      if (entered !== clientOtpCode) {
+        clientOtpVerified = false;
         setStatusMessage({ error: 'Invalid 6-digit OTP. Please check and try again.' });
         return;
       }
       clientOtpVerified = true;
-      setStatusMessage({ success: clientContactMode === 'email' ? 'Email verified successfully!' : 'Phone number verified successfully!' });
-      App.showToast(clientContactMode === 'email' ? 'Email verified!' : 'Phone verified!', 'success');
+      setStatusMessage({ success: 'Phone number verified successfully!' });
+      App.showToast('Phone verified!', 'success');
       App.render();
     },
 
     // --- Technician Form Helpers ---
     updateTechField(field, value) {
+      if (field === 'email') {
+        const hadOtpState = techEmailOtpSent || techEmailOtpVerified || Boolean(techPendingOtpEmail);
+        techForm.email = value;
+        if (hadOtpState && normalizeEmail(value) !== techPendingOtpEmail) {
+          techPendingOtpEmail = '';
+          techEmailOtpSent = false;
+          techEmailOtpVerified = false;
+          techForm.emailOtpInput = '';
+          lastError = '';
+          lastSuccess = '';
+          window.FixFlow.App.render();
+        }
+        return;
+      }
+      if (field === 'phone') {
+        const hadOtpState = techOtpSent || techOtpVerified;
+        techForm.phone = value;
+        if (hadOtpState) {
+          techOtpSent = false;
+          techOtpVerified = false;
+          techOtpCode = '';
+          techForm.otpInput = '';
+          lastError = '';
+          lastSuccess = '';
+          window.FixFlow.App.render();
+        }
+        return;
+      }
       techForm[field] = value;
+    },
+
+    updateTechLoginField(field, value) {
+      techLoginForm[field] = value;
     },
 
     updateTechNested(section, field, value) {
@@ -679,6 +874,63 @@ window.FixFlow = window.FixFlow || {};
       window.FixFlow.App.render();
     },
 
+    async sendTechEmailOtp() {
+      const { App } = window.FixFlow;
+      const email = normalizeEmail(techForm.email);
+      if (!email || !email.includes('@')) {
+        setStatusMessage({ error: 'Enter a valid email address first.' });
+        return;
+      }
+      const res = await trySupabaseEmailOtp(email);
+      techPendingOtpEmail = email;
+      techEmailOtpSent = true;
+      techEmailOtpVerified = false;
+      techForm.emailOtpInput = '';
+      if (res.sent) {
+        setStatusMessage({ success: `OTP sent to ${email}. Enter the 6-digit code below.` });
+        App.showToast(`OTP sent to ${email}`, 'success');
+      } else {
+        setStatusMessage({ error: res.error || `Unable to send OTP to ${email}.` });
+        App.showToast('Failed to send OTP email', 'warning');
+      }
+      App.render();
+    },
+
+    async verifyTechEmailOtp() {
+      const { App } = window.FixFlow;
+      if (!techEmailOtpSent) {
+        setStatusMessage({ error: 'Click Send OTP first.' });
+        return;
+      }
+      const currentEmail = normalizeEmail(techForm.email);
+      if (!techPendingOtpEmail || currentEmail !== techPendingOtpEmail) {
+        techPendingOtpEmail = '';
+        techEmailOtpSent = false;
+        techEmailOtpVerified = false;
+        techForm.emailOtpInput = '';
+        setStatusMessage({ error: 'Email changed. Please click Send OTP again.' });
+        App.render();
+        return;
+      }
+      const entered = (techForm.emailOtpInput || '').trim();
+      if (entered.length !== 6) {
+        setStatusMessage({ error: 'Enter the 6-digit OTP sent to your email.' });
+        return;
+      }
+      const res = await trySupabaseVerifyEmailOtp(techPendingOtpEmail, entered);
+      if (!res.ok) {
+        techEmailOtpVerified = false;
+        setStatusMessage({ error: 'Invalid or expired OTP for this email.' });
+        App.showToast('Invalid or expired OTP', 'error');
+        App.render();
+        return;
+      }
+      techEmailOtpVerified = true;
+      setStatusMessage({ success: `✓ Email verified for ${techPendingOtpEmail}!` });
+      App.showToast('Email Verified!', 'success');
+      App.render();
+    },
+
     sendTechOtp() {
       const { App } = window.FixFlow;
       const digits = cleanDigits(techForm.phone);
@@ -689,6 +941,7 @@ window.FixFlow = window.FixFlow || {};
       techOtpCode = generate6DigitOtp();
       techOtpSent = true;
       techOtpVerified = false;
+      techForm.otpInput = '';
       setStatusMessage({ success: `OTP sent to +91 ${digits} (SMS demo code: ${techOtpCode}).` });
       App.showToast(`OTP sent! Demo code: ${techOtpCode}`, 'info');
       App.render();
@@ -735,7 +988,7 @@ window.FixFlow = window.FixFlow || {};
       ev.preventDefault();
       if (isSubmitting) return;
       const { State, App } = window.FixFlow;
-      const email = (document.getElementById('login-email')?.value || '').trim().toLowerCase();
+      const email = normalizeEmail(document.getElementById('login-email')?.value);
       const password = document.getElementById('login-password')?.value || '';
       if (!email || !password) {
         setStatusMessage({ error: 'Please enter both email and password.' });
@@ -743,7 +996,6 @@ window.FixFlow = window.FixFlow || {};
       }
       isSubmitting = true;
 
-      // 1) Try Supabase Auth first
       const sbUser = await trySupabaseSignIn(email, password);
       if (sbUser) {
         const user = resolveUserAfterSupabaseAuth(sbUser, email, password);
@@ -764,7 +1016,6 @@ window.FixFlow = window.FixFlow || {};
         return;
       }
 
-      // 2) Graceful fallback to synced profiles / demo accounts
       const res = Auth.login(email, password);
       isSubmitting = false;
       if (!res.ok) {
@@ -776,11 +1027,63 @@ window.FixFlow = window.FixFlow || {};
       App.render();
     },
 
+    async handleTechLoginSubmit(ev) {
+      ev.preventDefault();
+      if (isSubmitting) return;
+      const { State, App } = window.FixFlow;
+      const techCode = normalizeTechCode(document.getElementById('tech-login-code')?.value || techLoginForm.techCode);
+      const email = normalizeEmail(document.getElementById('tech-login-email')?.value || techLoginForm.email);
+      const password = document.getElementById('tech-login-password')?.value || techLoginForm.password;
+
+      if (!techCode || !email || !password) {
+        setStatusMessage({ error: 'Please enter Technician ID, Email Address, and Password.' });
+        return;
+      }
+      isSubmitting = true;
+
+      let user = null;
+      const sbUser = await trySupabaseSignIn(email, password);
+      if (sbUser) {
+        user = resolveUserAfterSupabaseAuth(sbUser, email, password);
+      } else {
+        user = resolveLocalUser(email, password);
+      }
+      isSubmitting = false;
+
+      if (!user || user.role !== 'technician') {
+        setStatusMessage({ error: 'No matching Technician account found for those credentials.' });
+        App.showToast('Invalid technician credentials.', 'error');
+        return;
+      }
+
+      const expectedCode = getTechCodeForUser(user);
+      if (!expectedCode || expectedCode !== techCode) {
+        setStatusMessage({ error: 'Technician ID does not match this email account.' });
+        App.showToast('Technician ID mismatch.', 'error');
+        return;
+      }
+
+      State.setSession(user);
+      State.recordEvent({
+        role: 'technician',
+        actor: user.name,
+        category: 'AUTH',
+        action: 'TECH_LOGIN_SUCCESS',
+        details: `${user.name} (${expectedCode}) signed into Technician Portal.`,
+        level: 'success',
+      });
+      techLoginForm = { techCode: '', email: '', password: '' };
+      lastError = '';
+      lastSuccess = '';
+      App.showToast(`Welcome, ${user.name} (${expectedCode})!`, 'success');
+      App.render();
+    },
+
     async handleStaffLoginSubmit(ev) {
       ev.preventDefault();
       if (isSubmitting) return;
       const { State, App } = window.FixFlow;
-      const email = (document.getElementById('staff-email')?.value || '').trim().toLowerCase();
+      const email = normalizeEmail(document.getElementById('staff-email')?.value);
       const password = document.getElementById('staff-password')?.value || '';
       if (!email || !password) {
         setStatusMessage({ error: 'Please enter your company email and password.' });
@@ -827,11 +1130,20 @@ window.FixFlow = window.FixFlow || {};
     async handleForgotSubmit(ev) {
       ev.preventDefault();
       const { App } = window.FixFlow;
-      const email = (document.getElementById('forgot-email')?.value || '').trim().toLowerCase();
+      const email = normalizeEmail(document.getElementById('forgot-email')?.value);
       if (!email || !email.includes('@')) {
         setStatusMessage({ error: 'Enter a valid email address.' });
         return;
       }
+
+      // Verify a registered client account exists before calling Supabase Auth
+      const existing = await findRegisteredAccount(email, 'client');
+      if (!existing) {
+        setStatusMessage({ error: 'No client account found with that email address.' });
+        App.showToast('No client account found.', 'warning');
+        return;
+      }
+
       const sb = getSupabase();
       if (sb?.auth && typeof sb.auth.resetPasswordForEmail === 'function') {
         try {
@@ -851,6 +1163,43 @@ window.FixFlow = window.FixFlow || {};
       App.showToast('Password reset email sent!', 'success');
     },
 
+    async handleTechForgotSubmit(ev) {
+      ev.preventDefault();
+      const { App } = window.FixFlow;
+      const techCode = normalizeTechCode(document.getElementById('tech-forgot-code')?.value);
+      const email = normalizeEmail(document.getElementById('tech-forgot-email')?.value);
+      if (!techCode || !email || !email.includes('@')) {
+        setStatusMessage({ error: 'Enter both your Technician ID and registered Email Address.' });
+        return;
+      }
+
+      const existing = await findRegisteredAccount(email, 'technician');
+      const expectedCode = existing ? getTechCodeForUser(existing) : '';
+      if (!existing || !expectedCode || expectedCode !== techCode) {
+        setStatusMessage({ error: 'No technician account matches that Technician ID and email.' });
+        App.showToast('Technician record not found.', 'warning');
+        return;
+      }
+
+      const sb = getSupabase();
+      if (sb?.auth && typeof sb.auth.resetPasswordForEmail === 'function') {
+        try {
+          const { error } = await sb.auth.resetPasswordForEmail(email, {
+            redirectTo: EMAIL_REDIRECT_URL,
+          });
+          if (error) {
+            setStatusMessage({ error: error.message });
+            return;
+          }
+        } catch (err) {
+          setStatusMessage({ error: err?.message || 'Unable to send reset email right now.' });
+          return;
+        }
+      }
+      setStatusMessage({ success: `Password reset link sent to ${email} for ${techCode}.` });
+      App.showToast('Password reset email sent!', 'success');
+    },
+
     async handleClientSignupSubmit(ev) {
       ev.preventDefault();
       const { State, App } = window.FixFlow;
@@ -860,9 +1209,19 @@ window.FixFlow = window.FixFlow || {};
       }
       const name = clientForm.name.trim();
       const password = clientForm.password || '';
-      const email = clientForm.email.trim().toLowerCase();
+      const email = normalizeEmail(clientForm.email);
       const phoneDigits = cleanDigits(clientForm.phone);
 
+      if (!clientOtpVerified) {
+        setStatusMessage({
+          error:
+            clientContactMode === 'email'
+              ? 'Please verify your email first before creating your account.'
+              : 'Please verify your mobile OTP first before creating your account.',
+        });
+        App.showToast('Please verify first.', 'warning');
+        return;
+      }
       if (!name) {
         setStatusMessage({ error: 'Please enter your full name.' });
         return;
@@ -871,26 +1230,13 @@ window.FixFlow = window.FixFlow || {};
         setStatusMessage({ error: 'Password must be at least 6 characters.' });
         return;
       }
-      if (clientContactMode === 'email') {
-        if (!email || !email.includes('@')) {
-          setStatusMessage({ error: 'Please enter a valid email address.' });
-          return;
-        }
-        if (!clientOtpVerified) {
-          setStatusMessage({ error: 'Please verify your email first before creating your account.' });
-          App.showToast('Please verify your email first.', 'warning');
-          return;
-        }
+      if (clientContactMode === 'email' && (!email || !email.includes('@') || email !== clientPendingOtpEmail)) {
+        setStatusMessage({ error: 'Please verify your email first before creating your account.' });
+        return;
       }
-      if (clientContactMode === 'phone') {
-        if (phoneDigits.length !== 10) {
-          setStatusMessage({ error: 'Enter a valid 10-digit mobile number.' });
-          return;
-        }
-        if (!clientOtpVerified) {
-          setStatusMessage({ error: 'Please verify your mobile OTP first.' });
-          return;
-        }
+      if (clientContactMode === 'phone' && phoneDigits.length !== 10) {
+        setStatusMessage({ error: 'Enter a valid 10-digit mobile number.' });
+        return;
       }
 
       const finalEmail = email || `${phoneDigits}@phone.fixflow.in`;
@@ -911,6 +1257,8 @@ window.FixFlow = window.FixFlow || {};
       clientForm = createEmptyClientForm();
       clientOtpSent = false;
       clientOtpVerified = false;
+      clientOtpCode = '';
+      clientPendingOtpEmail = '';
       State.setSession(res.user);
       App.showToast(`Account created! Welcome to FixFlow, ${res.user.name}.`, 'success');
       App.render();
@@ -923,6 +1271,13 @@ window.FixFlow = window.FixFlow || {};
         App.showToast('New signups are currently disabled by Developer Ops.', 'warning');
         return;
       }
+      const step1Err = validateTechStep(1);
+      if (step1Err) {
+        techStep = 1;
+        setStatusMessage({ error: step1Err });
+        App.render();
+        return;
+      }
       const err = validateTechStep(3);
       if (err) {
         setStatusMessage({ error: err });
@@ -931,7 +1286,7 @@ window.FixFlow = window.FixFlow || {};
       }
 
       const f = techForm;
-      const email = f.email.trim().toLowerCase();
+      const email = normalizeEmail(f.email);
       const phone = `+91 ${cleanDigits(f.phone)}`;
       const sbUser = await trySupabaseSignUp(email, f.password, {
         name: f.name.trim(),
@@ -970,12 +1325,24 @@ window.FixFlow = window.FixFlow || {};
         return;
       }
 
+      const generatedCode = res.techCode || res.user.techCode || 'FF-TECH-XXXX';
+      createdTechInfo = {
+        techCode: generatedCode,
+        email,
+        name: res.user.name,
+        user: res.user,
+      };
       techForm = createEmptyTechForm();
       techStep = 1;
+      techEmailOtpSent = false;
+      techEmailOtpVerified = false;
+      techPendingOtpEmail = '';
       techOtpSent = false;
       techOtpVerified = false;
-      State.setSession(res.user);
-      App.showToast(`Application submitted! KYC status: Pending Review.`, 'success');
+      authTab = 'tech-created';
+      lastError = '';
+      lastSuccess = '';
+      App.showToast(`Application submitted! Save your ID: ${generatedCode}`, 'success');
       App.render();
     },
 
@@ -997,9 +1364,16 @@ window.FixFlow = window.FixFlow || {};
 
     fillOnly(ev, role) {
       ev.stopPropagation();
-      authTab = 'login';
       const demo = DEMO_ROLES.find((d) => d.role === role);
       if (!demo) return;
+      if (role === 'technician') {
+        techLoginForm = { techCode: demo.techCode || 'FF-TECH-0001', email: demo.email, password: demo.password };
+        authTab = 'tech-login';
+        window.FixFlow.App.render();
+        window.FixFlow.App.showToast(`Filled ${demo.title} credentials`, 'info');
+        return;
+      }
+      authTab = 'login';
       const emailEl = document.getElementById('login-email');
       const pwdEl = document.getElementById('login-password');
       if (emailEl && pwdEl) {
@@ -1011,6 +1385,7 @@ window.FixFlow = window.FixFlow || {};
 
     // --- Render Helpers for Dynamic Specialty Proof Cards ---
     renderSpecialtyProofCards() {
+      const { Utils } = window.FixFlow;
       const f = techForm;
       if (!f.specialties.length) return '';
 
@@ -1025,7 +1400,7 @@ window.FixFlow = window.FixFlow || {};
               <input
                 type="text"
                 placeholder="Wireman / ITI License No."
-                value="${window.FixFlow.Utils.escapeHtml(f.electrical.licenseNumber)}"
+                value="${Utils.escapeHtml(f.electrical.licenseNumber)}"
                 oninput="FixFlow.Auth.updateTechNested('electrical', 'licenseNumber', this.value)"
                 class="auth-input w-full px-3 py-2 rounded-lg text-xs"
               />
@@ -1057,7 +1432,7 @@ window.FixFlow = window.FixFlow || {};
               <input
                 type="text"
                 placeholder="HVAC / Appliance Cert No."
-                value="${window.FixFlow.Utils.escapeHtml(f.ac.certNumber)}"
+                value="${Utils.escapeHtml(f.ac.certNumber)}"
                 oninput="FixFlow.Auth.updateTechNested('ac', 'certNumber', this.value)"
                 class="auth-input w-full px-3 py-2 rounded-lg text-xs"
               />
@@ -1112,14 +1487,14 @@ window.FixFlow = window.FixFlow || {};
               <input
                 type="text"
                 placeholder="Past Work Ref Name"
-                value="${window.FixFlow.Utils.escapeHtml(f.plumbing.refName)}"
+                value="${Utils.escapeHtml(f.plumbing.refName)}"
                 oninput="FixFlow.Auth.updateTechNested('plumbing', 'refName', this.value)"
                 class="auth-input w-full px-3 py-2 rounded-lg text-xs"
               />
               <input
                 type="tel"
                 placeholder="Ref 10-digit Phone"
-                value="${window.FixFlow.Utils.escapeHtml(f.plumbing.refPhone)}"
+                value="${Utils.escapeHtml(f.plumbing.refPhone)}"
                 oninput="FixFlow.Auth.updateTechNested('plumbing', 'refPhone', this.value)"
                 class="auth-input w-full px-3 py-2 rounded-lg text-xs"
               />
@@ -1182,7 +1557,7 @@ window.FixFlow = window.FixFlow || {};
               <input
                 type="text"
                 placeholder="OR Reference Contact"
-                value="${window.FixFlow.Utils.escapeHtml(f.cleaning.refContact)}"
+                value="${Utils.escapeHtml(f.cleaning.refContact)}"
                 oninput="FixFlow.Auth.updateTechNested('cleaning', 'refContact', this.value)"
                 class="auth-input w-full px-3 py-2 rounded-lg text-xs"
               />
@@ -1205,6 +1580,7 @@ window.FixFlow = window.FixFlow || {};
 
     renderClientSignupForm() {
       const { Utils } = window.FixFlow;
+      const submitDisabled = !clientOtpVerified;
       return `
         <form onsubmit="FixFlow.Auth.handleClientSignupSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5">
           <div>
@@ -1221,7 +1597,7 @@ window.FixFlow = window.FixFlow || {};
 
           <div class="grid grid-cols-2 p-0.5 rounded-lg bg-white/10 border border-white/15 text-[11px] font-bold">
             <button type="button" onclick="FixFlow.Auth.setClientContactMode('email')" class="py-1.5 rounded-md transition ${clientContactMode === 'email' ? 'bg-white text-slate-900' : 'text-white/80 hover:text-white'}">
-              Email Verification
+              Email OTP
             </button>
             <button type="button" onclick="FixFlow.Auth.setClientContactMode('phone')" class="py-1.5 rounded-md transition ${clientContactMode === 'phone' ? 'bg-white text-slate-900' : 'text-white/80 hover:text-white'}">
               Phone OTP
@@ -1234,6 +1610,7 @@ window.FixFlow = window.FixFlow || {};
             <div class="space-y-2">
               <div class="flex gap-2">
                 <input
+                  id="client-signup-email"
                   type="email"
                   required
                   placeholder="you@email.com"
@@ -1242,35 +1619,26 @@ window.FixFlow = window.FixFlow || {};
                   class="auth-input flex-1 px-3.5 py-2.5 rounded-xl text-sm"
                 />
                 <button type="button" onclick="FixFlow.Auth.sendClientOtp()" class="px-3 py-2 rounded-xl bg-teal-500/80 hover:bg-teal-500 text-white text-[11px] font-bold shrink-0 transition">
-                  ${clientOtpSent ? 'Resend' : 'Verify'}
+                  ${clientOtpSent ? 'Resend' : 'Send OTP'}
                 </button>
               </div>
-              ${
-                clientOtpSent
-                  ? clientOtpVerified
-                    ? `<div class="px-3 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs font-bold">Email Verified ✓</div>`
-                    : clientOtpCode
-                      ? `
-                        <div class="flex gap-2 items-center">
-                          <input
-                            type="text"
-                            maxlength="6"
-                            placeholder="Enter 6-digit OTP"
-                            value="${Utils.escapeHtml(clientForm.otpInput)}"
-                            oninput="FixFlow.Auth.updateClientField('otpInput', this.value)"
-                            class="auth-input flex-1 px-3.5 py-2 rounded-xl text-xs font-mono-code"
-                          />
-                          <button type="button" onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0">Verify OTP</button>
-                        </div>
-                      `
-                      : `
-                        <div class="flex gap-2 items-center justify-between px-3 py-2 rounded-xl bg-white/10 border border-white/15">
-                          <span class="text-[11px] text-white/85">Check your inbox &amp; click the verification link</span>
-                          <button type="button" onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0">I've Verified ✓</button>
-                        </div>
-                      `
-                  : ''
-              }
+              <div class="flex gap-2 items-center">
+                <input
+                  id="client-email-otp"
+                  type="text"
+                  maxlength="6"
+                  ${!clientOtpSent || clientOtpVerified ? 'disabled' : ''}
+                  placeholder="${clientOtpSent ? 'Enter 6-digit OTP' : 'Click Send OTP first'}"
+                  value="${Utils.escapeHtml(clientForm.otpInput)}"
+                  oninput="FixFlow.Auth.updateClientField('otpInput', this.value)"
+                  class="auth-input flex-1 px-3.5 py-2 rounded-xl text-xs font-mono-code ${!clientOtpSent || clientOtpVerified ? 'opacity-55 cursor-not-allowed' : ''}"
+                />
+                ${
+                  clientOtpVerified
+                    ? `<span class="px-3 py-2 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold shrink-0">✓ Email Verified</span>`
+                    : `<button type="button" ${!clientOtpSent ? 'disabled' : ''} onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0 transition ${!clientOtpSent ? 'opacity-45 cursor-not-allowed' : ''}">Verify OTP</button>`
+                }
+              </div>
             </div>
           `
               : `
@@ -1289,27 +1657,22 @@ window.FixFlow = window.FixFlow || {};
                   ${clientOtpSent ? 'Resend' : 'Send OTP'}
                 </button>
               </div>
-              ${
-                clientOtpSent
-                  ? `
-                <div class="flex gap-2 items-center">
-                  <input
-                    type="text"
-                    maxlength="6"
-                    placeholder="Enter 6-digit OTP"
-                    value="${Utils.escapeHtml(clientForm.otpInput)}"
-                    oninput="FixFlow.Auth.updateClientField('otpInput', this.value)"
-                    class="auth-input flex-1 px-3.5 py-2 rounded-xl text-xs font-mono-code"
-                  />
-                  ${
-                    clientOtpVerified
-                      ? `<span class="px-3 py-2 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold shrink-0">Verified ✓</span>`
-                      : `<button type="button" onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0">Verify OTP</button>`
-                  }
-                </div>
-              `
-                  : ''
-              }
+              <div class="flex gap-2 items-center">
+                <input
+                  type="text"
+                  maxlength="6"
+                  ${!clientOtpSent || clientOtpVerified ? 'disabled' : ''}
+                  placeholder="${clientOtpSent ? 'Enter 6-digit OTP' : 'Click Send OTP first'}"
+                  value="${Utils.escapeHtml(clientForm.otpInput)}"
+                  oninput="FixFlow.Auth.updateClientField('otpInput', this.value)"
+                  class="auth-input flex-1 px-3.5 py-2 rounded-xl text-xs font-mono-code ${!clientOtpSent || clientOtpVerified ? 'opacity-55 cursor-not-allowed' : ''}"
+                />
+                ${
+                  clientOtpVerified
+                    ? `<span class="px-3 py-2 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold shrink-0">✓ Verified</span>`
+                    : `<button type="button" ${!clientOtpSent ? 'disabled' : ''} onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0 transition ${!clientOtpSent ? 'opacity-45 cursor-not-allowed' : ''}">Verify OTP</button>`
+                }
+              </div>
             </div>
           `
           }
@@ -1326,7 +1689,11 @@ window.FixFlow = window.FixFlow || {};
               class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm"
             />
           </div>
-          <button type="submit" class="auth-submit-btn w-full py-2.5 rounded-xl font-bold text-sm">
+          <button
+            type="submit"
+            ${submitDisabled ? 'disabled' : ''}
+            class="auth-submit-btn w-full py-2.5 rounded-xl font-bold text-sm transition ${submitDisabled ? 'opacity-50 cursor-not-allowed' : ''}"
+          >
             Create Client Account
           </button>
         </form>
@@ -1340,7 +1707,6 @@ window.FixFlow = window.FixFlow || {};
 
       return `
         <form onsubmit="FixFlow.Auth.handleTechSignupSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5 max-h-[58vh] overflow-y-auto">
-          <!-- Step Progress Bar -->
           <div class="grid grid-cols-3 gap-1.5 pb-2 border-b border-white/15">
             ${stepLabels
               .map(
@@ -1362,17 +1728,36 @@ window.FixFlow = window.FixFlow || {};
                 <label class="block text-[11px] font-semibold text-white/90 mb-1">Full Name *</label>
                 <input type="text" placeholder="Rahul Sharma" value="${Utils.escapeHtml(f.name)}" oninput="FixFlow.Auth.updateTechField('name', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
               </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label class="block text-[11px] font-semibold text-white/90 mb-1">Email *</label>
-                  <input type="email" placeholder="pro@email.com" value="${Utils.escapeHtml(f.email)}" oninput="FixFlow.Auth.updateTechField('email', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
+
+              <!-- Email + Inline 6-digit OTP Verification -->
+              <div class="space-y-1.5">
+                <label class="block text-[11px] font-semibold text-white/90">Email &amp; OTP Verification *</label>
+                <div class="flex gap-2">
+                  <input id="tech-signup-email" type="email" placeholder="pro@email.com" value="${Utils.escapeHtml(f.email)}" oninput="FixFlow.Auth.updateTechField('email', this.value)" class="auth-input flex-1 px-3 py-2 rounded-xl text-xs" />
+                  <button type="button" onclick="FixFlow.Auth.sendTechEmailOtp()" class="px-3 py-2 rounded-xl bg-teal-500/80 hover:bg-teal-500 text-white text-[11px] font-bold shrink-0">
+                    ${techEmailOtpSent ? 'Resend' : 'Send OTP'}
+                  </button>
                 </div>
-                <div>
-                  <label class="block text-[11px] font-semibold text-white/90 mb-1">Password (min 6) *</label>
-                  <input type="password" minlength="6" placeholder="••••••" value="${Utils.escapeHtml(f.password)}" oninput="FixFlow.Auth.updateTechField('password', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
+                <div class="flex gap-2 items-center">
+                  <input
+                    id="tech-email-otp"
+                    type="text"
+                    maxlength="6"
+                    ${!techEmailOtpSent || techEmailOtpVerified ? 'disabled' : ''}
+                    placeholder="${techEmailOtpSent ? 'Enter 6-digit email OTP' : 'Click Send OTP first'}"
+                    value="${Utils.escapeHtml(f.emailOtpInput)}"
+                    oninput="FixFlow.Auth.updateTechField('emailOtpInput', this.value)"
+                    class="auth-input flex-1 px-3 py-1.5 rounded-xl text-xs font-mono-code ${!techEmailOtpSent || techEmailOtpVerified ? 'opacity-55 cursor-not-allowed' : ''}"
+                  />
+                  ${
+                    techEmailOtpVerified
+                      ? `<span class="px-2.5 py-1.5 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold shrink-0">✓ Email Verified</span>`
+                      : `<button type="button" ${!techEmailOtpSent ? 'disabled' : ''} onclick="FixFlow.Auth.verifyTechEmailOtp()" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0 ${!techEmailOtpSent ? 'opacity-45 cursor-not-allowed' : ''}">Verify OTP</button>`
+                  }
                 </div>
               </div>
-              <div class="space-y-2">
+
+              <div class="space-y-1.5">
                 <label class="block text-[11px] font-semibold text-white/90">Phone &amp; OTP Verification *</label>
                 <div class="flex gap-2">
                   <input type="tel" maxlength="10" placeholder="10-digit mobile" value="${Utils.escapeHtml(f.phone)}" oninput="FixFlow.Auth.updateTechField('phone', this.value)" class="auth-input flex-1 px-3 py-2 rounded-xl text-xs" />
@@ -1380,30 +1765,37 @@ window.FixFlow = window.FixFlow || {};
                     ${techOtpSent ? 'Resend' : 'Send OTP'}
                   </button>
                 </div>
-                ${
-                  techOtpSent
-                    ? `
-                  <div class="flex gap-2 items-center">
-                    <input type="text" maxlength="6" placeholder="6-digit OTP" value="${Utils.escapeHtml(f.otpInput)}" oninput="FixFlow.Auth.updateTechField('otpInput', this.value)" class="auth-input flex-1 px-3 py-1.5 rounded-xl text-xs font-mono-code" />
-                    ${
-                      techOtpVerified
-                        ? `<span class="px-2.5 py-1.5 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold">Verified ✓</span>`
-                        : `<button type="button" onclick="FixFlow.Auth.verifyTechOtp()" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold">Verify</button>`
-                    }
-                  </div>
-                `
-                    : ''
-                }
+                <div class="flex gap-2 items-center">
+                  <input
+                    type="text"
+                    maxlength="6"
+                    ${!techOtpSent || techOtpVerified ? 'disabled' : ''}
+                    placeholder="${techOtpSent ? 'Enter 6-digit phone OTP' : 'Click Send OTP first'}"
+                    value="${Utils.escapeHtml(f.otpInput)}"
+                    oninput="FixFlow.Auth.updateTechField('otpInput', this.value)"
+                    class="auth-input flex-1 px-3 py-1.5 rounded-xl text-xs font-mono-code ${!techOtpSent || techOtpVerified ? 'opacity-55 cursor-not-allowed' : ''}"
+                  />
+                  ${
+                    techOtpVerified
+                      ? `<span class="px-2.5 py-1.5 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold shrink-0">✓ Verified</span>`
+                      : `<button type="button" ${!techOtpSent ? 'disabled' : ''} onclick="FixFlow.Auth.verifyTechOtp()" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0 ${!techOtpSent ? 'opacity-45 cursor-not-allowed' : ''}">Verify OTP</button>`
+                  }
+                </div>
               </div>
+
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-[11px] font-semibold text-white/90 mb-1">Password (min 6) *</label>
+                  <input type="password" minlength="6" placeholder="••••••" value="${Utils.escapeHtml(f.password)}" oninput="FixFlow.Auth.updateTechField('password', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
+                </div>
                 <div>
                   <label class="block text-[11px] font-semibold text-white/90 mb-1">Service Zone *</label>
                   <input type="text" placeholder="Indiranagar Zone" value="${Utils.escapeHtml(f.zone)}" oninput="FixFlow.Auth.updateTechField('zone', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
                 </div>
-                <div>
-                  <label class="block text-[11px] font-semibold text-white/90 mb-1">Emergency Contact *</label>
-                  <input type="tel" maxlength="10" placeholder="10-digit mobile" value="${Utils.escapeHtml(f.emergencyContact)}" oninput="FixFlow.Auth.updateTechField('emergencyContact', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
-                </div>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-white/90 mb-1">Emergency Contact *</label>
+                <input type="tel" maxlength="10" placeholder="10-digit mobile" value="${Utils.escapeHtml(f.emergencyContact)}" oninput="FixFlow.Auth.updateTechField('emergencyContact', this.value)" class="auth-input w-full px-3 py-2 rounded-xl text-xs" />
               </div>
             </div>
           `
@@ -1437,7 +1829,6 @@ window.FixFlow = window.FixFlow || {};
                 </div>
               </div>
 
-              <!-- Universal Proof -->
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <label class="auth-input w-full px-3 py-2 rounded-xl text-xs flex items-center justify-between gap-2 cursor-pointer">
                   <span id="file-lbl-root-resumeFileName" class="truncate text-white/85">${f.resumeFileName || 'Upload Resume (.pdf,.doc)'}</span>
@@ -1457,7 +1848,6 @@ window.FixFlow = window.FixFlow || {};
                 class="auth-input w-full px-3 py-2 rounded-xl text-xs"
               >${Utils.escapeHtml(f.experienceSummary)}</textarea>
 
-              <!-- Specialties Checkboxes -->
               <div>
                 <label class="block text-[11px] font-semibold text-white/90 mb-1.5">Select Specialties * (unlocks proof cards below)</label>
                 <div class="flex flex-wrap gap-1.5">
@@ -1478,7 +1868,6 @@ window.FixFlow = window.FixFlow || {};
                 </div>
               </div>
 
-              <!-- Dynamic Specialty Proof Cards -->
               ${Auth.renderSpecialtyProofCards()}
 
               <label class="flex items-start gap-2 text-[11px] text-white/90 bg-white/10 border border-white/15 rounded-xl p-2.5 cursor-pointer">
@@ -1511,7 +1900,6 @@ window.FixFlow = window.FixFlow || {};
           `
           }
 
-          <!-- Wizard Nav Buttons -->
           <div class="flex items-center justify-between gap-2 pt-2 border-t border-white/15">
             ${
               techStep > 1
@@ -1586,6 +1974,24 @@ window.FixFlow = window.FixFlow || {};
         `;
       }
 
+      const showMainTabs = authTab === 'login' || authTab === 'tech-login' || authTab === 'signup';
+      const titleMap = {
+        login: 'Sign in to FixFlow',
+        'tech-login': 'Technician Sign In',
+        forgot: 'Reset your password',
+        'tech-forgot': 'Technician Password Reset',
+        'tech-created': 'Application Submitted!',
+        signup: signupRole === 'technician' ? 'Join as a FixFlow Pro' : 'Create Client Account',
+      };
+      const subMap = {
+        login: 'Sign in with your client email and password.',
+        'tech-login': 'Enter your Technician ID, email, and password.',
+        forgot: 'We will verify your account and send a reset link.',
+        'tech-forgot': 'Verify both Technician ID and email to reset.',
+        'tech-created': 'Save your unique Technician ID for future logins.',
+        signup: signupRole === 'technician' ? '3-step KYC & skill verification onboarding.' : 'Book trusted home professionals in seconds.',
+      };
+
       return `
         <div
           class="min-h-screen w-full flex flex-col lg:flex-row auth-full-bg"
@@ -1658,54 +2064,49 @@ window.FixFlow = window.FixFlow || {};
             <div class="relative z-10 w-full max-w-lg animate-fade-up">
               <div class="flex items-center justify-between mb-5">
                 <div class="hero-text-shadow">
-                  <h2 class="text-2xl font-extrabold text-white tracking-tight">
-                    ${
-                      authTab === 'login'
-                        ? 'Sign in to FixFlow'
-                        : authTab === 'forgot'
-                          ? 'Reset your password'
-                          : signupRole === 'technician'
-                            ? 'Join as a FixFlow Pro'
-                            : 'Create Client Account'
-                    }
-                  </h2>
-                  <p class="text-sm text-white/90 font-medium mt-1">
-                    ${
-                      authTab === 'login'
-                        ? 'Sign in with your email and password to continue.'
-                        : authTab === 'forgot'
-                          ? 'We will email you a secure password reset link.'
-                          : signupRole === 'technician'
-                            ? '3-step KYC & skill verification onboarding.'
-                            : 'Book trusted home professionals in seconds.'
-                    }
-                  </p>
+                  <h2 class="text-2xl font-extrabold text-white tracking-tight">${titleMap[authTab] || 'Sign in to FixFlow'}</h2>
+                  <p class="text-sm text-white/90 font-medium mt-1">${subMap[authTab] || ''}</p>
                 </div>
               </div>
 
               ${
-                authTab !== 'forgot'
-                  ? signupAllowed
-                    ? `
-                  <div class="grid grid-cols-2 p-1 auth-tabs-wrap rounded-xl mb-4">
-                    <button
-                      type="button"
-                      onclick="FixFlow.Auth.setTab('login')"
-                      class="py-2 text-xs font-bold rounded-lg transition ${authTab === 'login' ? 'auth-tab-active' : 'auth-tab-inactive'}"
-                    >Sign In</button>
+                showMainTabs
+                  ? `
+                <div class="grid ${signupAllowed ? 'grid-cols-3' : 'grid-cols-2'} p-1 auth-tabs-wrap rounded-xl mb-4">
+                  <button
+                    type="button"
+                    onclick="FixFlow.Auth.setTab('login')"
+                    class="py-2 text-xs font-bold rounded-lg transition ${authTab === 'login' ? 'auth-tab-active' : 'auth-tab-inactive'}"
+                  >Sign In</button>
+                  <button
+                    type="button"
+                    onclick="FixFlow.Auth.setTab('tech-login')"
+                    class="py-2 text-xs font-bold rounded-lg transition ${authTab === 'tech-login' ? 'auth-tab-active' : 'auth-tab-inactive'}"
+                  >Tech Sign In</button>
+                  ${
+                    signupAllowed
+                      ? `
                     <button
                       type="button"
                       onclick="FixFlow.Auth.setTab('signup')"
                       class="py-2 text-xs font-bold rounded-lg transition ${authTab === 'signup' ? 'auth-tab-active' : 'auth-tab-inactive'}"
                     >Create Account</button>
-                  </div>
-                `
-                    : `
-                  <div class="mb-4 px-3.5 py-2.5 rounded-xl bg-amber-950/55 border border-amber-400/35 text-amber-100 text-xs flex items-center gap-2 backdrop-blur-md">
-                    <i data-lucide="lock" class="w-4 h-4 shrink-0 text-amber-300"></i>
-                    <span>New signups are temporarily disabled via Developer Feature Flag.</span>
-                  </div>
-                `
+                  `
+                      : ''
+                  }
+                </div>
+              `
+                  : ''
+              }
+
+              ${
+                !signupAllowed && authTab === 'login'
+                  ? `
+                <div class="mb-4 px-3.5 py-2.5 rounded-xl bg-amber-950/55 border border-amber-400/35 text-amber-100 text-xs flex items-center gap-2 backdrop-blur-md">
+                  <i data-lucide="lock" class="w-4 h-4 shrink-0 text-amber-300"></i>
+                  <span>New signups are temporarily disabled via Developer Feature Flag.</span>
+                </div>
+              `
                   : ''
               }
 
@@ -1725,39 +2126,18 @@ window.FixFlow = window.FixFlow || {};
                     <label for="login-email" class="block text-xs font-semibold text-white/90 mb-1.5">Email Address</label>
                     <div class="relative">
                       <i data-lucide="mail" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                      <input
-                        id="login-email"
-                        type="email"
-                        required
-                        placeholder="you@example.com"
-                        class="auth-input w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm"
-                      />
+                      <input id="login-email" type="email" required placeholder="you@example.com" class="auth-input w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm" />
                     </div>
                   </div>
                   <div>
                     <div class="flex items-center justify-between mb-1.5">
                       <label for="login-password" class="block text-xs font-semibold text-white/90">Password</label>
-                      <button
-                        type="button"
-                        onclick="FixFlow.Auth.setTab('forgot')"
-                        class="text-[11px] font-semibold text-teal-200 hover:text-white transition"
-                      >Forgot password?</button>
+                      <button type="button" onclick="FixFlow.Auth.setTab('forgot')" class="text-[11px] font-semibold text-teal-200 hover:text-white transition">Forgot password?</button>
                     </div>
                     <div class="relative">
                       <i data-lucide="key-round" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                      <input
-                        id="login-password"
-                        type="${showPassword ? 'text' : 'password'}"
-                        required
-                        placeholder="Enter password"
-                        class="auth-input w-full pl-10 pr-10 py-2.5 rounded-xl text-sm"
-                      />
-                      <button
-                        type="button"
-                        id="toggle-pwd-btn"
-                        onclick="FixFlow.Auth.togglePassword()"
-                        class="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white transition"
-                      >
+                      <input id="login-password" type="${showPassword ? 'text' : 'password'}" required placeholder="Enter password" class="auth-input w-full pl-10 pr-10 py-2.5 rounded-xl text-sm" />
+                      <button type="button" id="toggle-pwd-btn" onclick="FixFlow.Auth.togglePassword('login-password','toggle-pwd-btn')" class="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white transition">
                         <i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
                       </button>
                     </div>
@@ -1768,23 +2148,122 @@ window.FixFlow = window.FixFlow || {};
                   </button>
                 </form>
               `
-                  : authTab === 'forgot'
+                  : authTab === 'tech-login'
                     ? `
-                <form onsubmit="FixFlow.Auth.handleForgotSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-4">
+                <form onsubmit="FixFlow.Auth.handleTechLoginSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5">
                   <div>
-                    <label for="forgot-email" class="block text-xs font-semibold text-white/90 mb-1.5">Registered Email Address</label>
-                    <input id="forgot-email" type="email" required placeholder="you@example.com" class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm" />
+                    <label for="tech-login-code" class="block text-xs font-semibold text-white/90 mb-1.5">Technician ID</label>
+                    <div class="relative">
+                      <i data-lucide="badge-check" class="w-4 h-4 text-emerald-300/80 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                      <input
+                        id="tech-login-code"
+                        type="text"
+                        required
+                        placeholder="FF-TECH-0001"
+                        value="${Utils.escapeHtml(techLoginForm.techCode)}"
+                        oninput="FixFlow.Auth.updateTechLoginField('techCode', this.value.toUpperCase())"
+                        class="auth-input w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm font-mono-code uppercase"
+                      />
+                    </div>
                   </div>
-                  <button type="submit" class="auth-submit-btn w-full py-2.5 rounded-xl font-bold text-sm">
-                    Send Reset Link
-                  </button>
-                  <button type="button" onclick="FixFlow.Auth.setTab('login')" class="w-full py-1.5 text-xs font-semibold text-white/80 hover:text-white transition">
-                    ← Back to Sign In
+                  <div>
+                    <label for="tech-login-email" class="block text-xs font-semibold text-white/90 mb-1.5">Email Address</label>
+                    <div class="relative">
+                      <i data-lucide="mail" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                      <input
+                        id="tech-login-email"
+                        type="email"
+                        required
+                        placeholder="tech@fixflow.in"
+                        value="${Utils.escapeHtml(techLoginForm.email)}"
+                        oninput="FixFlow.Auth.updateTechLoginField('email', this.value)"
+                        class="auth-input w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                      <label for="tech-login-password" class="block text-xs font-semibold text-white/90">Password</label>
+                      <button type="button" onclick="FixFlow.Auth.setTab('tech-forgot')" class="text-[11px] font-semibold text-emerald-200 hover:text-white transition">Forgot password?</button>
+                    </div>
+                    <div class="relative">
+                      <i data-lucide="key-round" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                      <input
+                        id="tech-login-password"
+                        type="${showPassword ? 'text' : 'password'}"
+                        required
+                        placeholder="Enter password"
+                        value="${Utils.escapeHtml(techLoginForm.password)}"
+                        oninput="FixFlow.Auth.updateTechLoginField('password', this.value)"
+                        class="auth-input w-full pl-10 pr-10 py-2.5 rounded-xl text-sm"
+                      />
+                      <button type="button" id="toggle-tech-pwd-btn" onclick="FixFlow.Auth.togglePassword('tech-login-password','toggle-tech-pwd-btn')" class="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white transition">
+                        <i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
+                      </button>
+                    </div>
+                  </div>
+                  <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-bold text-sm flex items-center justify-center gap-2 transition shadow-md">
+                    <span>Sign In as Technician</span>
+                    <i data-lucide="arrow-right" class="w-4 h-4"></i>
                   </button>
                 </form>
               `
-                    : `
-                <!-- Signup Role Toggle: Client vs Technician -->
+                    : authTab === 'forgot'
+                      ? `
+                <form onsubmit="FixFlow.Auth.handleForgotSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-4">
+                  <div>
+                    <label for="forgot-email" class="block text-xs font-semibold text-white/90 mb-1.5">Registered Client Email</label>
+                    <input id="forgot-email" type="email" required placeholder="you@example.com" class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm" />
+                  </div>
+                  <button type="submit" class="auth-submit-btn w-full py-2.5 rounded-xl font-bold text-sm">Send Reset Link</button>
+                  <button type="button" onclick="FixFlow.Auth.setTab('login')" class="w-full py-1.5 text-xs font-semibold text-white/80 hover:text-white transition">← Back to Sign In</button>
+                </form>
+              `
+                      : authTab === 'tech-forgot'
+                        ? `
+                <form onsubmit="FixFlow.Auth.handleTechForgotSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5">
+                  <div>
+                    <label for="tech-forgot-code" class="block text-xs font-semibold text-white/90 mb-1.5">Technician ID</label>
+                    <input id="tech-forgot-code" type="text" required placeholder="FF-TECH-0001" class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm font-mono-code uppercase" />
+                  </div>
+                  <div>
+                    <label for="tech-forgot-email" class="block text-xs font-semibold text-white/90 mb-1.5">Registered Technician Email</label>
+                    <input id="tech-forgot-email" type="email" required placeholder="tech@fixflow.in" class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm" />
+                  </div>
+                  <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white font-bold text-sm">Send Reset Link</button>
+                  <button type="button" onclick="FixFlow.Auth.setTab('tech-login')" class="w-full py-1.5 text-xs font-semibold text-white/80 hover:text-white transition">← Back to Tech Sign In</button>
+                </form>
+              `
+                        : authTab === 'tech-created' && createdTechInfo
+                          ? `
+                <div class="auth-glass-card rounded-2xl p-6 space-y-4 text-center">
+                  <div class="w-12 h-12 rounded-2xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center mx-auto">
+                    <i data-lucide="badge-check" class="w-6 h-6"></i>
+                  </div>
+                  <div>
+                    <h3 class="text-base font-extrabold text-white">KYC Submitted for Review</h3>
+                    <p class="text-xs text-white/80 mt-1">Welcome, ${Utils.escapeHtml(createdTechInfo.name)}! Save your unique Technician ID below — you will need it every time you sign in.</p>
+                  </div>
+                  <div class="p-4 rounded-xl bg-zinc-950/60 border border-emerald-400/40 flex items-center justify-between gap-2">
+                    <div class="text-left">
+                      <div class="text-[10px] uppercase tracking-wider text-emerald-300 font-bold">Your Technician ID</div>
+                      <div class="font-mono-code text-xl font-extrabold text-white tracking-wide mt-0.5">${Utils.escapeHtml(createdTechInfo.techCode)}</div>
+                    </div>
+                    <button type="button" onclick="FixFlow.Auth.copyTechCode('${Utils.escapeHtml(createdTechInfo.techCode)}')" class="px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-extrabold transition shrink-0">
+                      Copy ID
+                    </button>
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <button type="button" onclick="FixFlow.Auth.setTab('tech-login')" class="py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition">
+                      Go to Tech Sign In →
+                    </button>
+                    <button type="button" onclick="FixFlow.Auth.enterCreatedTechPortal()" class="auth-submit-btn py-2.5 rounded-xl text-xs font-bold">
+                      Enter Portal Now
+                    </button>
+                  </div>
+                </div>
+              `
+                          : `
                 <div class="grid grid-cols-2 gap-2 mb-3">
                   <button
                     type="button"
@@ -1854,7 +2333,7 @@ window.FixFlow = window.FixFlow || {};
                           </div>
                         </div>
                         <div class="mt-2 pt-1.5 border-t border-white/15 font-mono-code text-[10px] text-white/80 leading-snug">
-                          <div class="truncate">${d.email} / ${d.password}</div>
+                          <div class="truncate">${d.email} / ${d.password}${d.techCode ? ` • ${d.techCode}` : ''}</div>
                         </div>
                       </button>
                     `
@@ -1868,11 +2347,7 @@ window.FixFlow = window.FixFlow || {};
               <!-- Subtle Footer Link to Separate Company Staff Portal -->
               <div class="mt-4 pt-3 border-t border-white/15 flex items-center justify-between text-xs text-white/75 hero-text-shadow">
                 <span>FixFlow Home Services</span>
-                <button
-                  type="button"
-                  onclick="FixFlow.Auth.setTab('staff')"
-                  class="font-semibold text-white/90 hover:text-teal-200 transition"
-                >
+                <button type="button" onclick="FixFlow.Auth.setTab('staff')" class="font-semibold text-white/90 hover:text-teal-200 transition">
                   Company Staff Login →
                 </button>
               </div>

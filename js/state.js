@@ -180,6 +180,7 @@ window.FixFlow = window.FixFlow || {};
           password: 'tech123',
           role: 'technician',
           techId: 'tech-1',
+          techCode: 'FF-TECH-0001',
           phone: '+91 99100 55667',
           avatarInitials: 'RS',
         },
@@ -473,6 +474,7 @@ window.FixFlow = window.FixFlow || {};
       technicians: [
         {
           id: 'tech-1',
+          techCode: 'FF-TECH-0001',
           name: 'Rahul Sharma',
           email: 'tech@fixflow.in',
           phone: '+91 99100 55667',
@@ -486,6 +488,7 @@ window.FixFlow = window.FixFlow || {};
         },
         {
           id: 'tech-2',
+          techCode: 'FF-TECH-0002',
           name: 'Priya Nair',
           email: 'priya.nair@fixflow.in',
           phone: '+91 98450 33441',
@@ -499,6 +502,7 @@ window.FixFlow = window.FixFlow || {};
         },
         {
           id: 'tech-3',
+          techCode: 'FF-TECH-0003',
           name: 'Arjun Patel',
           email: 'arjun.patel@fixflow.in',
           phone: '+91 97390 77882',
@@ -512,6 +516,7 @@ window.FixFlow = window.FixFlow || {};
         },
         {
           id: 'tech-4',
+          techCode: 'FF-TECH-0004',
           name: 'Vikram Singh',
           email: 'vikram.singh@fixflow.in',
           phone: '+91 96111 22994',
@@ -1462,10 +1467,21 @@ window.FixFlow = window.FixFlow || {};
       .catch((err) => console.warn('FixFlow Supabase services delete error:', err));
   }
 
+  function isMissingColumnError(error, colName) {
+    if (!error) return false;
+    const msg = String(error.message || '').toLowerCase();
+    return (
+      error.code === 'PGRST204' ||
+      error.code === '42703' ||
+      (msg.includes('column') && msg.includes(String(colName || '').toLowerCase())) ||
+      (msg.includes('could not find') && msg.includes(String(colName || '').toLowerCase()))
+    );
+  }
+
   function upsertProfileRemote(user) {
     const sb = getSupabase();
     if (!sb || !user || !user.id) return;
-    const row = {
+    const baseRow = {
       id: user.id,
       name: user.name || '',
       email: (user.email || '').trim().toLowerCase(),
@@ -1475,10 +1491,20 @@ window.FixFlow = window.FixFlow || {};
       ...(user.status !== undefined ? { status: user.status } : {}),
       ...(user.rating !== undefined ? { rating: user.rating } : {}),
     };
+    const rowWithTechId = user.techCode ? { ...baseRow, technician_id: user.techCode } : baseRow;
     sb.from('profiles')
-      .upsert(row, { onConflict: 'id' })
+      .upsert(rowWithTechId, { onConflict: 'id' })
       .then(({ error }) => {
-        if (error) console.warn('FixFlow Supabase profiles upsert failed:', error.message);
+        if (!error) return;
+        if (user.techCode && isMissingColumnError(error, 'technician_id')) {
+          return sb
+            .from('profiles')
+            .upsert(baseRow, { onConflict: 'id' })
+            .then(({ error: retryErr }) => {
+              if (retryErr) console.warn('FixFlow Supabase profiles upsert retry failed:', retryErr.message);
+            });
+        }
+        console.warn('FixFlow Supabase profiles upsert failed:', error.message);
       })
       .catch((err) => console.warn('FixFlow Supabase profiles upsert error:', err));
   }
@@ -1489,9 +1515,43 @@ window.FixFlow = window.FixFlow || {};
     sb.from('technician_kyc')
       .upsert(kyc, { onConflict: 'id' })
       .then(({ error }) => {
-        if (error) console.warn('FixFlow Supabase technician_kyc upsert failed:', error.message);
+        if (!error) return;
+        if (kyc.technician_id && isMissingColumnError(error, 'technician_id')) {
+          const fallback = { ...kyc };
+          delete fallback.technician_id;
+          return sb
+            .from('technician_kyc')
+            .upsert(fallback, { onConflict: 'id' })
+            .then(({ error: retryErr }) => {
+              if (retryErr) console.warn('FixFlow Supabase technician_kyc upsert retry failed:', retryErr.message);
+            });
+        }
+        console.warn('FixFlow Supabase technician_kyc upsert failed:', error.message);
       })
       .catch((err) => console.warn('FixFlow Supabase technician_kyc upsert error:', err));
+  }
+
+  function generateTechCode() {
+    const used = new Set();
+    let maxNum = 0;
+    const scan = (val) => {
+      const m = String(val || '').toUpperCase().match(/^FF-TECH-(\d+)$/);
+      if (m) {
+        used.add(m[0]);
+        const n = parseInt(m[1], 10);
+        if (n > maxNum) maxNum = n;
+      }
+    };
+    (state.users || []).forEach((u) => scan(u.techCode));
+    (state.technicians || []).forEach((t) => scan(t.techCode));
+    (state.technicianKyc || []).forEach((k) => scan(k.technician_id));
+    let next = Math.max(maxNum + 1, 1);
+    let candidate = `FF-TECH-${String(next).padStart(4, '0')}`;
+    while (used.has(candidate)) {
+      next += 1;
+      candidate = `FF-TECH-${String(next).padStart(4, '0')}`;
+    }
+    return candidate;
   }
 
   function insertAuditLogRemote(entry) {
@@ -1865,7 +1925,14 @@ window.FixFlow = window.FixFlow || {};
           rows.forEach((row) => {
             if (!row || !['client', 'technician'].includes(row.role) || !row.email) return;
             const cleanEmail = String(row.email).trim().toLowerCase();
-            if (state.users.some((u) => u.id === row.id || (u.email || '').toLowerCase() === cleanEmail)) return;
+            const existing = state.users.find((u) => u.id === row.id || (u.email || '').toLowerCase() === cleanEmail);
+            if (existing) {
+              if (row.role === 'technician' && row.technician_id && !existing.techCode) {
+                existing.techCode = row.technician_id;
+                anyChanged = true;
+              }
+              return;
+            }
             const name = row.name || cleanEmail.split('@')[0] || 'User';
             const initials = name
               .trim()
@@ -1874,12 +1941,20 @@ window.FixFlow = window.FixFlow || {};
               .join('')
               .toUpperCase()
               .slice(0, 2) || (row.role === 'technician' ? 'TH' : 'CL');
+            const matchedTech = row.role === 'technician'
+              ? (state.technicians || []).find((t) => (t.email || '').toLowerCase() === cleanEmail)
+              : null;
+            const mappedTechCode =
+              row.role === 'technician'
+                ? row.technician_id || matchedTech?.techCode || (cleanEmail === 'tech@fixflow.in' ? 'FF-TECH-0001' : generateTechCode())
+                : null;
             state.users.push({
               id: row.id,
               name,
               email: cleanEmail,
               password: '',
               role: row.role,
+              ...(row.role === 'technician' ? { techId: matchedTech?.id || row.id, techCode: mappedTechCode } : {}),
               phone: row.phone || '',
               avatarInitials: initials,
               fromRemote: true,
@@ -1925,6 +2000,22 @@ window.FixFlow = window.FixFlow || {};
           if (!parsed.internalMessages) parsed.internalMessages = seed.internalMessages;
           if (!parsed.threadReads) parsed.threadReads = seed.threadReads;
           if (!Array.isArray(parsed.technicianKyc)) parsed.technicianKyc = [];
+          // Backfill unique FF-TECH-XXXX codes for pre-existing localStorage snapshots
+          (parsed.technicians || []).forEach((t, idx) => {
+            if (!t.techCode) {
+              t.techCode = t.id === 'tech-1' ? 'FF-TECH-0001' : `FF-TECH-${String(idx + 1).padStart(4, '0')}`;
+            }
+          });
+          (parsed.users || []).forEach((u) => {
+            if (u.role === 'technician' && !u.techCode) {
+              if ((u.email || '').toLowerCase() === 'tech@fixflow.in' || u.techId === 'tech-1') {
+                u.techCode = 'FF-TECH-0001';
+              } else {
+                const matched = (parsed.technicians || []).find((t) => t.id === u.techId || (t.email || '').toLowerCase() === (u.email || '').toLowerCase());
+                u.techCode = matched?.techCode || 'FF-TECH-0001';
+              }
+            }
+          });
           // Ensure every role has default profile & settings keys
           Object.keys(seed.profiles).forEach((role) => {
             if (!parsed.profiles[role]) parsed.profiles[role] = seed.profiles[role];
@@ -2018,6 +2109,7 @@ window.FixFlow = window.FixFlow || {};
         role: user.role,
         phone: user.phone,
         techId: user.techId || null,
+        techCode: user.techCode || null,
         avatarInitials: user.avatarInitials || user.name.slice(0, 2).toUpperCase(),
       };
       localStorage.setItem(SESSION_KEY, JSON.stringify(safe));
@@ -2135,6 +2227,7 @@ window.FixFlow = window.FixFlow || {};
         .toUpperCase()
         .slice(0, 2) || 'TH';
       const techId = Utils.generateId('tech');
+      const techCode = kyc?.techCode || generateTechCode();
       const userId = id || Utils.generateId('usr');
       const now = new Date().toISOString();
 
@@ -2145,6 +2238,7 @@ window.FixFlow = window.FixFlow || {};
         password,
         role: 'technician',
         techId,
+        techCode,
         phone: phone?.trim() || '',
         avatarInitials: initials,
         zone: zone || 'Indiranagar Zone',
@@ -2154,6 +2248,7 @@ window.FixFlow = window.FixFlow || {};
 
       const newTech = {
         id: techId,
+        techCode,
         name: name.trim(),
         email: cleanEmail,
         phone: phone?.trim() || '',
@@ -2172,6 +2267,7 @@ window.FixFlow = window.FixFlow || {};
       const kycRecord = {
         id: Utils.generateId('kyc'),
         profile_id: userId,
+        technician_id: techCode,
         full_name: name.trim(),
         email: cleanEmail,
         phone: phone?.trim() || '',
@@ -2205,6 +2301,7 @@ window.FixFlow = window.FixFlow || {};
         email: cleanEmail,
         phone: phone?.trim() || '',
         role: 'technician',
+        techCode,
         zone: zone || '',
         status: 'Offline',
         rating: 0,
@@ -2216,11 +2313,11 @@ window.FixFlow = window.FixFlow || {};
         actor: newUser.name,
         category: 'AUTH',
         action: 'TECH_SIGNUP_KYC',
-        details: `New technician onboarded (${kycRecord.specialties.join(', ')}) — KYC pending review.`,
+        details: `New technician onboarded (${techCode} • ${kycRecord.specialties.join(', ')}) — KYC pending review.`,
         level: 'info',
       });
       saveState(true);
-      return { ok: true, user: newUser, kyc: kycRecord };
+      return { ok: true, user: newUser, kyc: kycRecord, techCode };
     },
 
     // --- Client Actions ---
