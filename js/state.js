@@ -1471,6 +1471,9 @@ window.FixFlow = window.FixFlow || {};
       email: (user.email || '').trim().toLowerCase(),
       phone: user.phone || '',
       role: user.role || 'client',
+      ...(user.zone !== undefined ? { zone: user.zone } : {}),
+      ...(user.status !== undefined ? { status: user.status } : {}),
+      ...(user.rating !== undefined ? { rating: user.rating } : {}),
     };
     sb.from('profiles')
       .upsert(row, { onConflict: 'id' })
@@ -1478,6 +1481,17 @@ window.FixFlow = window.FixFlow || {};
         if (error) console.warn('FixFlow Supabase profiles upsert failed:', error.message);
       })
       .catch((err) => console.warn('FixFlow Supabase profiles upsert error:', err));
+  }
+
+  function upsertTechnicianKycRemote(kyc) {
+    const sb = getSupabase();
+    if (!sb || !kyc || !kyc.id) return;
+    sb.from('technician_kyc')
+      .upsert(kyc, { onConflict: 'id' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase technician_kyc upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase technician_kyc upsert error:', err));
   }
 
   function insertAuditLogRemote(entry) {
@@ -1843,29 +1857,29 @@ window.FixFlow = window.FixFlow || {};
         console.warn('FixFlow Supabase services fetch failed:', servicesRes.value.error.message);
       }
 
-      // profiles (merge newly registered client profiles so they can sign in on any device)
+      // profiles (merge newly registered client/technician profiles so they can sign in on any device)
       if (profilesRes.status === 'fulfilled' && !profilesRes.value.error) {
         const rows = profilesRes.value.data || [];
         if (rows.length > 0) {
           if (!Array.isArray(state.users)) state.users = [];
           rows.forEach((row) => {
-            if (!row || row.role !== 'client' || !row.email) return;
+            if (!row || !['client', 'technician'].includes(row.role) || !row.email) return;
             const cleanEmail = String(row.email).trim().toLowerCase();
             if (state.users.some((u) => u.id === row.id || (u.email || '').toLowerCase() === cleanEmail)) return;
-            const name = row.name || cleanEmail.split('@')[0] || 'Client';
+            const name = row.name || cleanEmail.split('@')[0] || 'User';
             const initials = name
               .trim()
               .split(/\s+/)
               .map((w) => w[0])
               .join('')
               .toUpperCase()
-              .slice(0, 2) || 'CL';
+              .slice(0, 2) || (row.role === 'technician' ? 'TH' : 'CL');
             state.users.push({
               id: row.id,
               name,
               email: cleanEmail,
               password: '',
-              role: 'client',
+              role: row.role,
               phone: row.phone || '',
               avatarInitials: initials,
               fromRemote: true,
@@ -1910,6 +1924,7 @@ window.FixFlow = window.FixFlow || {};
           if (!parsed.settings) parsed.settings = seed.settings;
           if (!parsed.internalMessages) parsed.internalMessages = seed.internalMessages;
           if (!parsed.threadReads) parsed.threadReads = seed.threadReads;
+          if (!Array.isArray(parsed.technicianKyc)) parsed.technicianKyc = [];
           // Ensure every role has default profile & settings keys
           Object.keys(seed.profiles).forEach((role) => {
             if (!parsed.profiles[role]) parsed.profiles[role] = seed.profiles[role];
@@ -2038,6 +2053,8 @@ window.FixFlow = window.FixFlow || {};
       return state;
     },
 
+    getSupabase,
+
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -2070,7 +2087,7 @@ window.FixFlow = window.FixFlow || {};
     },
 
     // --- Auth Actions ---
-    registerClient({ name, email, password, phone }) {
+    registerClient({ name, email, password, phone, id }) {
       const cleanEmail = email.trim().toLowerCase();
       if (state.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
         return { ok: false, error: 'An account with this email already exists.' };
@@ -2083,7 +2100,7 @@ window.FixFlow = window.FixFlow || {};
         .toUpperCase()
         .slice(0, 2) || 'CL';
       const newUser = {
-        id: Utils.generateId('usr'),
+        id: id || Utils.generateId('usr'),
         name: name.trim(),
         email: cleanEmail,
         password,
@@ -2103,6 +2120,107 @@ window.FixFlow = window.FixFlow || {};
       });
       saveState(true);
       return { ok: true, user: newUser };
+    },
+
+    registerTechnician({ name, email, password, phone, id, zone, kyc }) {
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (state.users.some((u) => (u.email || '').toLowerCase() === cleanEmail)) {
+        return { ok: false, error: 'An account with this email already exists.' };
+      }
+      const initials = name
+        .trim()
+        .split(/\s+/)
+        .map((w) => w[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2) || 'TH';
+      const techId = Utils.generateId('tech');
+      const userId = id || Utils.generateId('usr');
+      const now = new Date().toISOString();
+
+      const newUser = {
+        id: userId,
+        name: name.trim(),
+        email: cleanEmail,
+        password,
+        role: 'technician',
+        techId,
+        phone: phone?.trim() || '',
+        avatarInitials: initials,
+        zone: zone || 'Indiranagar Zone',
+        kycStatus: 'pending',
+      };
+      state.users.push(newUser);
+
+      const newTech = {
+        id: techId,
+        name: name.trim(),
+        email: cleanEmail,
+        phone: phone?.trim() || '',
+        specialties: Array.isArray(kyc?.specialties) && kyc.specialties.length ? kyc.specialties : ['AC & Appliances'],
+        rating: 0,
+        jobsCompleted: 0,
+        status: 'Offline',
+        avatarInitials: initials,
+        avatarGradient: 'from-emerald-500 to-cyan-600',
+        city: zone || 'Indiranagar Zone',
+        kycStatus: 'pending',
+      };
+      if (!Array.isArray(state.technicians)) state.technicians = [];
+      state.technicians.push(newTech);
+
+      const kycRecord = {
+        id: Utils.generateId('kyc'),
+        profile_id: userId,
+        full_name: name.trim(),
+        email: cleanEmail,
+        phone: phone?.trim() || '',
+        service_zone: zone || '',
+        emergency_contact: kyc?.emergencyContact || '',
+        aadhaar_number: kyc?.aadhaarNumber || '',
+        pan_number: kyc?.panNumber || '',
+        driving_licence: kyc?.drivingLicence || null,
+        vehicle_type: kyc?.vehicleType || 'Bike',
+        specialties: kyc?.specialties || [],
+        years_experience: Number(kyc?.yearsExperience) || 0,
+        resume_url: kyc?.resumeUrl || null,
+        experience_summary: kyc?.experienceSummary || '',
+        tool_kit_photo_url: kyc?.toolKitPhotoUrl || null,
+        bg_check_consent: Boolean(kyc?.bgCheckConsent),
+        specialty_proofs: kyc?.specialtyProofs || {},
+        bank_holder_name: kyc?.bankHolderName || '',
+        bank_account_number: kyc?.bankAccountNumber || '',
+        bank_ifsc: kyc?.bankIfsc || '',
+        upi_id: kyc?.upiId || null,
+        kyc_status: 'pending',
+        created_at: now,
+        updated_at: now,
+      };
+      if (!Array.isArray(state.technicianKyc)) state.technicianKyc = [];
+      state.technicianKyc.unshift(kycRecord);
+
+      upsertProfileRemote({
+        id: userId,
+        name: name.trim(),
+        email: cleanEmail,
+        phone: phone?.trim() || '',
+        role: 'technician',
+        zone: zone || '',
+        status: 'Offline',
+        rating: 0,
+      });
+      upsertTechnicianKycRemote(kycRecord);
+
+      logEvent({
+        role: 'technician',
+        actor: newUser.name,
+        category: 'AUTH',
+        action: 'TECH_SIGNUP_KYC',
+        details: `New technician onboarded (${kycRecord.specialties.join(', ')}) — KYC pending review.`,
+        level: 'info',
+      });
+      saveState(true);
+      return { ok: true, user: newUser, kyc: kycRecord };
     },
 
     // --- Client Actions ---
