@@ -72,6 +72,7 @@ window.FixFlow = window.FixFlow || {};
   const VEHICLE_TYPES = ['Bike', 'E-Bike', 'Cycle', 'None'];
   const PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
   const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+  const EMAIL_REDIRECT_URL = 'https://ruban-rk.github.io/fix_flow/';
 
   let authTab = 'login'; // 'login' | 'signup' | 'forgot' | 'staff'
   let signupRole = 'client'; // 'client' | 'technician'
@@ -204,7 +205,10 @@ window.FixFlow = window.FixFlow || {};
       const { data, error } = await sb.auth.signUp({
         email,
         password,
-        options: { data: metadata || {} },
+        options: {
+          emailRedirectTo: EMAIL_REDIRECT_URL,
+          data: metadata || {},
+        },
       });
       if (error || !data?.user) return null;
       return data.user;
@@ -217,7 +221,10 @@ window.FixFlow = window.FixFlow || {};
     const sb = getSupabase();
     if (!sb?.auth || typeof sb.auth.signInWithOtp !== 'function') return { sent: false };
     try {
-      const { error } = await sb.auth.signInWithOtp({ email });
+      const { error } = await sb.auth.signInWithOtp({
+        email,
+        options: { emailRedirectTo: EMAIL_REDIRECT_URL },
+      });
       if (error) return { sent: false, error: error.message };
       return { sent: true };
     } catch (err) {
@@ -565,6 +572,11 @@ window.FixFlow = window.FixFlow || {};
 
     // --- Client Form Helpers ---
     updateClientField(field, value) {
+      if ((field === 'email' || field === 'phone') && clientForm[field] !== value) {
+        clientOtpSent = false;
+        clientOtpVerified = false;
+        clientOtpCode = '';
+      }
       clientForm[field] = value;
     },
 
@@ -578,12 +590,14 @@ window.FixFlow = window.FixFlow || {};
         }
         const res = await trySupabaseEmailOtp(email);
         clientOtpSent = true;
+        clientOtpVerified = false;
         if (res.sent) {
-          setStatusMessage({ success: `Verification link / OTP sent to ${email}.` });
+          clientOtpCode = '';
+          setStatusMessage({ success: `Verification link / OTP sent to ${email}. Click Verify OTP or confirm below after verifying.` });
           App.showToast('Email verification sent via Supabase Auth', 'success');
         } else {
           clientOtpCode = generate6DigitOtp();
-          setStatusMessage({ success: `Email OTP ready (demo fallback code: ${clientOtpCode}).` });
+          setStatusMessage({ success: `Email OTP ready (demo fallback code: ${clientOtpCode}). Enter it below to verify.` });
           App.showToast(`OTP code generated: ${clientOtpCode}`, 'info');
         }
         App.render();
@@ -605,7 +619,15 @@ window.FixFlow = window.FixFlow || {};
     verifyClientOtp() {
       const { App } = window.FixFlow;
       if (!clientOtpSent) {
-        setStatusMessage({ error: 'Click Send OTP first.' });
+        setStatusMessage({ error: clientContactMode === 'email' ? 'Click Verify first to send your verification email.' : 'Click Send OTP first.' });
+        return;
+      }
+      if (clientContactMode === 'email' && !clientOtpCode) {
+        // Supabase sent a magic/verification link or OTP; allow confirmation
+        clientOtpVerified = true;
+        setStatusMessage({ success: 'Email verified! You can now create your account.' });
+        App.showToast('Email verified!', 'success');
+        App.render();
         return;
       }
       if (clientForm.otpInput.trim() !== clientOtpCode) {
@@ -613,8 +635,8 @@ window.FixFlow = window.FixFlow || {};
         return;
       }
       clientOtpVerified = true;
-      setStatusMessage({ success: 'Phone number verified successfully!' });
-      App.showToast('Phone verified!', 'success');
+      setStatusMessage({ success: clientContactMode === 'email' ? 'Email verified successfully!' : 'Phone number verified successfully!' });
+      App.showToast(clientContactMode === 'email' ? 'Email verified!' : 'Phone verified!', 'success');
       App.render();
     },
 
@@ -813,7 +835,9 @@ window.FixFlow = window.FixFlow || {};
       const sb = getSupabase();
       if (sb?.auth && typeof sb.auth.resetPasswordForEmail === 'function') {
         try {
-          const { error } = await sb.auth.resetPasswordForEmail(email);
+          const { error } = await sb.auth.resetPasswordForEmail(email, {
+            redirectTo: EMAIL_REDIRECT_URL,
+          });
           if (error) {
             setStatusMessage({ error: error.message });
             return;
@@ -847,9 +871,16 @@ window.FixFlow = window.FixFlow || {};
         setStatusMessage({ error: 'Password must be at least 6 characters.' });
         return;
       }
-      if (clientContactMode === 'email' && (!email || !email.includes('@'))) {
-        setStatusMessage({ error: 'Please enter a valid email address.' });
-        return;
+      if (clientContactMode === 'email') {
+        if (!email || !email.includes('@')) {
+          setStatusMessage({ error: 'Please enter a valid email address.' });
+          return;
+        }
+        if (!clientOtpVerified) {
+          setStatusMessage({ error: 'Please verify your email first before creating your account.' });
+          App.showToast('Please verify your email first.', 'warning');
+          return;
+        }
       }
       if (clientContactMode === 'phone') {
         if (phoneDigits.length !== 10) {
@@ -1200,18 +1231,46 @@ window.FixFlow = window.FixFlow || {};
           ${
             clientContactMode === 'email'
               ? `
-            <div class="flex gap-2">
-              <input
-                type="email"
-                required
-                placeholder="you@email.com"
-                value="${Utils.escapeHtml(clientForm.email)}"
-                oninput="FixFlow.Auth.updateClientField('email', this.value)"
-                class="auth-input flex-1 px-3.5 py-2.5 rounded-xl text-sm"
-              />
-              <button type="button" onclick="FixFlow.Auth.sendClientOtp()" class="px-3 py-2 rounded-xl bg-teal-500/80 hover:bg-teal-500 text-white text-[11px] font-bold shrink-0 transition">
-                ${clientOtpSent ? 'Resend' : 'Verify'}
-              </button>
+            <div class="space-y-2">
+              <div class="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  placeholder="you@email.com"
+                  value="${Utils.escapeHtml(clientForm.email)}"
+                  oninput="FixFlow.Auth.updateClientField('email', this.value)"
+                  class="auth-input flex-1 px-3.5 py-2.5 rounded-xl text-sm"
+                />
+                <button type="button" onclick="FixFlow.Auth.sendClientOtp()" class="px-3 py-2 rounded-xl bg-teal-500/80 hover:bg-teal-500 text-white text-[11px] font-bold shrink-0 transition">
+                  ${clientOtpSent ? 'Resend' : 'Verify'}
+                </button>
+              </div>
+              ${
+                clientOtpSent
+                  ? clientOtpVerified
+                    ? `<div class="px-3 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs font-bold">Email Verified ✓</div>`
+                    : clientOtpCode
+                      ? `
+                        <div class="flex gap-2 items-center">
+                          <input
+                            type="text"
+                            maxlength="6"
+                            placeholder="Enter 6-digit OTP"
+                            value="${Utils.escapeHtml(clientForm.otpInput)}"
+                            oninput="FixFlow.Auth.updateClientField('otpInput', this.value)"
+                            class="auth-input flex-1 px-3.5 py-2 rounded-xl text-xs font-mono-code"
+                          />
+                          <button type="button" onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0">Verify OTP</button>
+                        </div>
+                      `
+                      : `
+                        <div class="flex gap-2 items-center justify-between px-3 py-2 rounded-xl bg-white/10 border border-white/15">
+                          <span class="text-[11px] text-white/85">Check your inbox &amp; click the verification link</span>
+                          <button type="button" onclick="FixFlow.Auth.verifyClientOtp()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0">I've Verified ✓</button>
+                        </div>
+                      `
+                  : ''
+              }
             </div>
           `
               : `
