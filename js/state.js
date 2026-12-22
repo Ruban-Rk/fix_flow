@@ -1147,30 +1147,207 @@ window.FixFlow = window.FixFlow || {};
   let realtimeChannel = null;
   let supabaseSyncStarted = false;
 
-  // --- Supabase Cloud Sync & Realtime Layer ---
+  // --- Supabase Cloud Sync & Realtime Layer (snake_case PostgreSQL schema) ---
   function getSupabase() {
     return window.FixFlow && window.FixFlow.supabase ? window.FixFlow.supabase : null;
   }
 
-  function flagEntryToRow(key, flag) {
+  function bookingToRow(b) {
+    const items = Array.isArray(b.items) ? b.items : [];
+    const first = items[0] || {};
+    const qty = items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) || 1;
+    const tech = b.techId ? (state.technicians || []).find((t) => t.id === b.techId) : null;
+    const total = Number(b.total) || 0;
+    return {
+      id: b.id,
+      client_id: b.clientId || null,
+      client_name: b.clientName || '',
+      client_email: b.clientEmail || '',
+      tech_id: b.techId || null,
+      tech_name: tech?.name || b.techName || null,
+      service_id: first.serviceId || null,
+      service_title: first.name || '',
+      category: first.category || '',
+      quantity: qty,
+      slot_date: b.scheduledDate || null,
+      slot_time: b.timeSlot || null,
+      address: b.address || '',
+      distance_km: b.distanceKm ?? null,
+      eta_mins: b.etaMins ?? null,
+      base_price: Number(b.subtotal) || 0,
+      surge_applied: Boolean((Number(b.surgeAmount) || 0) > 0),
+      promo_code: b.promoCode || null,
+      discount: Number(b.discount) || 0,
+      total_price: total,
+      tech_payout: Math.round(total * 0.75),
+      otp: b.otp || null,
+      status: b.status || 'Pending',
+      created_at: b.createdAt || new Date().toISOString(),
+      updated_at: b.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  function rowToBooking(row, existing) {
+    const basePrice = Number(row.base_price) || 0;
+    const totalPrice = Number(row.total_price) || 0;
+    const discount = Number(row.discount) || 0;
+    const qty = Math.max(1, Number(row.quantity) || 1);
+    const surgeAmount = row.surge_applied ? Math.max(0, totalPrice + discount - basePrice) : 0;
+    const items =
+      existing && Array.isArray(existing.items) && existing.items.length
+        ? existing.items
+        : row.service_title
+          ? [
+              {
+                serviceId: row.service_id || '',
+                name: row.service_title,
+                category: row.category || '',
+                unitPrice: Math.round(basePrice / qty) || basePrice,
+                qty,
+                addOns: [],
+              },
+            ]
+          : [];
+    return {
+      ...(existing || {}),
+      id: row.id,
+      clientId: row.client_id ?? existing?.clientId ?? null,
+      clientName: row.client_name ?? existing?.clientName ?? '',
+      clientEmail: row.client_email ?? existing?.clientEmail ?? '',
+      techId: row.tech_id ?? null,
+      techName: row.tech_name ?? existing?.techName ?? null,
+      items,
+      scheduledDate: row.slot_date ?? existing?.scheduledDate ?? '',
+      timeSlot: row.slot_time ?? existing?.timeSlot ?? '',
+      address: row.address ?? existing?.address ?? '',
+      distanceKm: row.distance_km ?? existing?.distanceKm ?? 1.8,
+      etaMins: row.eta_mins ?? existing?.etaMins ?? 9,
+      subtotal: basePrice,
+      surgeAmount,
+      promoCode: row.promo_code ?? null,
+      discount,
+      total: totalPrice,
+      otp: row.otp ?? existing?.otp ?? '',
+      status: row.status ?? existing?.status ?? 'Pending',
+      createdAt: row.created_at ?? existing?.createdAt ?? new Date().toISOString(),
+      updatedAt: row.updated_at ?? existing?.updatedAt ?? new Date().toISOString(),
+      accepted: existing?.accepted ?? (row.status === 'On the Way' || row.status === 'In Progress' || row.status === 'Completed'),
+      otpVerified: existing?.otpVerified ?? (row.status === 'In Progress' || row.status === 'Completed'),
+      claimedBy: existing?.claimedBy ?? (row.tech_id ? 'pro' : null),
+      review: existing?.review ?? null,
+    };
+  }
+
+  function ticketToRow(t) {
+    return {
+      id: t.id,
+      source_role: t.sourceRole || 'client',
+      booking_id: t.bookingId || null,
+      author_name: t.reporterName || '',
+      author_email: t.reporterEmail || '',
+      subject: t.subject || '',
+      category: t.category || 'Other',
+      priority: t.priority || 'Medium',
+      status: t.status || 'Open',
+      escalated_to_dev: Boolean(t.escalatedToDev),
+      fixed_by_dev: Boolean(t.devFixed),
+      created_at: t.createdAt || new Date().toISOString(),
+      updated_at: t.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  function rowToTicket(row, existing) {
+    return {
+      ...(existing || {}),
+      id: row.id,
+      sourceRole: row.source_role ?? existing?.sourceRole ?? 'client',
+      bookingId: row.booking_id ?? null,
+      reporterName: row.author_name ?? existing?.reporterName ?? '',
+      reporterEmail: row.author_email ?? existing?.reporterEmail ?? '',
+      subject: row.subject ?? existing?.subject ?? '',
+      category: row.category ?? existing?.category ?? 'Other',
+      priority: row.priority ?? existing?.priority ?? 'Medium',
+      status: row.status ?? existing?.status ?? 'Open',
+      escalatedToDev: Boolean(row.escalated_to_dev),
+      devFixed: Boolean(row.fixed_by_dev),
+      createdAt: row.created_at ?? existing?.createdAt ?? new Date().toISOString(),
+      updatedAt: row.updated_at ?? existing?.updatedAt ?? new Date().toISOString(),
+      message: existing?.message ?? row.subject ?? '',
+      replies: Array.isArray(existing?.replies) ? existing.replies : [],
+    };
+  }
+
+  function inferTeamReceiverRole(threadId, senderRole) {
+    const tid = String(threadId || '');
+    if (tid.startsWith('support-client:')) return senderRole === 'client' ? 'support' : 'client';
+    const pair = tid.split('-');
+    if (pair.length === 2) {
+      const other = pair.find((p) => p !== senderRole && !(p === 'dev' && senderRole === 'developer') && !(p === 'tech' && senderRole === 'technician'));
+      if (other === 'dev') return 'developer';
+      if (other === 'tech') return 'technician';
+      if (other) return other;
+    }
+    return null;
+  }
+
+  function messageToRow({ id, channelType, refId, senderName, senderRole, receiverRole, body, createdAt }) {
+    return {
+      id,
+      channel_type: channelType,
+      ref_id: refId || '',
+      sender_name: senderName || 'User',
+      sender_role: senderRole || 'system',
+      receiver_role: receiverRole || null,
+      body: body || '',
+      created_at: createdAt || new Date().toISOString(),
+    };
+  }
+
+  function flagEntryToRow(key, flag, updatedBy) {
     return {
       key,
       enabled: Boolean(flag?.enabled),
-      label: flag?.label || key,
-      description: flag?.description || '',
-      message: flag?.message ?? null,
-      style: flag?.style || 'dev',
+      value: flag?.message ?? null,
+      updated_by: updatedBy || 'System',
+      updated_at: new Date().toISOString(),
     };
   }
 
   function rowToFlagEntry(row, existing) {
-    return {
+    const entry = {
       ...(existing || {}),
       enabled: Boolean(row.enabled),
-      label: row.label || existing?.label || row.key,
-      description: row.description ?? existing?.description ?? '',
-      ...(row.message !== undefined && row.message !== null ? { message: row.message } : existing?.message ? { message: existing.message } : {}),
-      style: row.style || existing?.style || 'dev',
+      label: existing?.label || row.key,
+      description: existing?.description || '',
+      style: existing?.style || 'dev',
+    };
+    if (row.value !== undefined && row.value !== null) {
+      entry.message = row.value;
+    }
+    return entry;
+  }
+
+  function auditLogToRow(entry) {
+    return {
+      id: entry.id,
+      actor: entry.actor || 'System',
+      role: entry.role || 'system',
+      action: entry.action || '',
+      details: entry.details || '',
+      created_at: entry.timestamp || new Date().toISOString(),
+    };
+  }
+
+  function rowToAuditLog(row, existing) {
+    return {
+      id: row.id,
+      actor: row.actor ?? existing?.actor ?? 'System',
+      role: row.role ?? existing?.role ?? 'system',
+      category: existing?.category ?? 'SYSTEM',
+      action: row.action ?? existing?.action ?? '',
+      details: row.details ?? existing?.details ?? '',
+      level: existing?.level ?? 'info',
+      timestamp: row.created_at ?? existing?.timestamp ?? new Date().toISOString(),
     };
   }
 
@@ -1178,7 +1355,7 @@ window.FixFlow = window.FixFlow || {};
     const sb = getSupabase();
     if (!sb || !booking || !booking.id) return;
     sb.from('bookings')
-      .upsert(booking, { onConflict: 'id' })
+      .upsert(bookingToRow(booking), { onConflict: 'id' })
       .then(({ error }) => {
         if (error) console.warn('FixFlow Supabase bookings upsert failed:', error.message);
       })
@@ -1189,29 +1366,29 @@ window.FixFlow = window.FixFlow || {};
     const sb = getSupabase();
     if (!sb || !ticket || !ticket.id) return;
     sb.from('tickets')
-      .upsert(ticket, { onConflict: 'id' })
+      .upsert(ticketToRow(ticket), { onConflict: 'id' })
       .then(({ error }) => {
         if (error) console.warn('FixFlow Supabase tickets upsert failed:', error.message);
       })
       .catch((err) => console.warn('FixFlow Supabase tickets upsert error:', err));
   }
 
-  function insertMessageRemote(msg) {
+  function insertMessageRemote(msgPayload) {
     const sb = getSupabase();
-    if (!sb || !msg || !msg.id) return;
+    if (!sb || !msgPayload || !msgPayload.id) return;
     sb.from('messages')
-      .insert(msg)
+      .insert(messageToRow(msgPayload))
       .then(({ error }) => {
         if (error) console.warn('FixFlow Supabase messages insert failed:', error.message);
       })
       .catch((err) => console.warn('FixFlow Supabase messages insert error:', err));
   }
 
-  function upsertFeatureFlagRemote(key, flag) {
+  function upsertFeatureFlagRemote(key, flag, updatedBy) {
     const sb = getSupabase();
     if (!sb || !key || !flag) return;
     sb.from('feature_flags')
-      .upsert(flagEntryToRow(key, flag), { onConflict: 'key' })
+      .upsert(flagEntryToRow(key, flag, updatedBy), { onConflict: 'key' })
       .then(({ error }) => {
         if (error) console.warn('FixFlow Supabase feature_flags upsert failed:', error.message);
       })
@@ -1222,7 +1399,7 @@ window.FixFlow = window.FixFlow || {};
     const sb = getSupabase();
     if (!sb || !entry || !entry.id) return;
     sb.from('audit_logs')
-      .insert(entry)
+      .insert(auditLogToRow(entry))
       .then(({ error }) => {
         if (error) console.warn('FixFlow Supabase audit_logs insert failed:', error.message);
       })
@@ -1243,28 +1420,55 @@ window.FixFlow = window.FixFlow || {};
 
   function mergeIncomingMessage(row) {
     if (!row || !row.id) return false;
-    const bid = String(row.bookingId || '');
-    if (bid.startsWith('thread:')) {
-      const threadId = bid.slice('thread:'.length);
+    const channelType = row.channel_type;
+    const refId = String(row.ref_id || '');
+    const text = row.body ?? '';
+    const timestamp = row.created_at || new Date().toISOString();
+
+    if (channelType === 'team') {
+      if (!refId) return false;
       if (!state.internalMessages) state.internalMessages = {};
-      if (!Array.isArray(state.internalMessages[threadId])) state.internalMessages[threadId] = [];
-      if (state.internalMessages[threadId].some((m) => m.id === row.id)) return false;
-      state.internalMessages[threadId].push({
+      if (!Array.isArray(state.internalMessages[refId])) state.internalMessages[refId] = [];
+      if (state.internalMessages[refId].some((m) => m.id === row.id)) return false;
+      state.internalMessages[refId].push({
         id: row.id,
-        senderRole: row.senderRole,
-        senderName: row.senderName,
-        text: row.text,
-        timestamp: row.timestamp,
+        senderRole: row.sender_role,
+        senderName: row.sender_name,
+        text,
+        timestamp,
       });
       return true;
     }
-    if (bid.startsWith('ticket:')) {
-      // Ticket replies are stored on the ticket row; avoid duplicating into booking chat.
-      return false;
+
+    if (channelType === 'ticket') {
+      const ticket = (state.tickets || []).find((t) => t.id === refId);
+      if (!ticket) return false;
+      if (!Array.isArray(ticket.replies)) ticket.replies = [];
+      const dup = ticket.replies.some(
+        (r) => (r.id && r.id === row.id) || (r.senderName === row.sender_name && r.text === text && r.timestamp === timestamp)
+      );
+      if (dup) return false;
+      ticket.replies.push({
+        id: row.id,
+        senderRole: row.sender_role,
+        senderName: row.sender_name,
+        text,
+        timestamp,
+      });
+      return true;
     }
+
+    // Default: 'booking'
     if (!Array.isArray(state.messages)) state.messages = [];
     if (state.messages.some((m) => m.id === row.id)) return false;
-    state.messages.push(row);
+    state.messages.push({
+      id: row.id,
+      bookingId: refId,
+      senderRole: row.sender_role,
+      senderName: row.sender_name,
+      text,
+      timestamp,
+    });
     return true;
   }
 
@@ -1283,8 +1487,9 @@ window.FixFlow = window.FixFlow || {};
         }
       } else if (row?.id) {
         const idx = state.bookings.findIndex((b) => b.id === row.id);
-        if (idx !== -1) state.bookings[idx] = { ...state.bookings[idx], ...row };
-        else state.bookings.unshift(row);
+        const mapped = rowToBooking(row, idx !== -1 ? state.bookings[idx] : null);
+        if (idx !== -1) state.bookings[idx] = mapped;
+        else state.bookings.unshift(mapped);
         changed = true;
       }
     } else if (table === 'tickets') {
@@ -1297,8 +1502,9 @@ window.FixFlow = window.FixFlow || {};
         }
       } else if (row?.id) {
         const idx = state.tickets.findIndex((t) => t.id === row.id);
-        if (idx !== -1) state.tickets[idx] = { ...state.tickets[idx], ...row };
-        else state.tickets.unshift(row);
+        const mapped = rowToTicket(row, idx !== -1 ? state.tickets[idx] : null);
+        if (idx !== -1) state.tickets[idx] = mapped;
+        else state.tickets.unshift(mapped);
         changed = true;
       }
     } else if (table === 'messages') {
@@ -1314,11 +1520,10 @@ window.FixFlow = window.FixFlow || {};
         changed = mergeIncomingMessage(row);
       }
     } else if (table === 'feature_flags') {
-      const flagKey = row?.key || row?.id;
-      if (eventType === 'DELETE' && (oldRow?.key || oldRow?.id)) {
-        const delKey = oldRow.key || oldRow.id;
-        if (state.featureFlags?.[delKey]) {
-          delete state.featureFlags[delKey];
+      const flagKey = row?.key;
+      if (eventType === 'DELETE' && oldRow?.key) {
+        if (state.featureFlags?.[oldRow.key]) {
+          delete state.featureFlags[oldRow.key];
           changed = true;
         }
       } else if (flagKey) {
@@ -1336,7 +1541,7 @@ window.FixFlow = window.FixFlow || {};
         }
       } else if (row?.id) {
         if (!state.auditLogs.some((l) => l.id === row.id)) {
-          state.auditLogs.unshift(row);
+          state.auditLogs.unshift(rowToAuditLog(row, null));
           if (state.auditLogs.length > MAX_AUDIT_LOGS) {
             state.auditLogs = state.auditLogs.slice(0, MAX_AUDIT_LOGS);
           }
@@ -1382,10 +1587,10 @@ window.FixFlow = window.FixFlow || {};
     try {
       const [flagsRes, bookingsRes, ticketsRes, messagesRes, logsRes] = await Promise.allSettled([
         sb.from('feature_flags').select('*'),
-        sb.from('bookings').select('*').order('createdAt', { ascending: false }),
-        sb.from('tickets').select('*').order('createdAt', { ascending: false }),
-        sb.from('messages').select('*').order('timestamp', { ascending: true }),
-        sb.from('audit_logs').select('*').order('timestamp', { ascending: false }).limit(MAX_AUDIT_LOGS),
+        sb.from('bookings').select('*').order('created_at', { ascending: false }),
+        sb.from('tickets').select('*').order('created_at', { ascending: false }),
+        sb.from('messages').select('*').order('created_at', { ascending: true }),
+        sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(MAX_AUDIT_LOGS),
       ]);
 
       // feature_flags
@@ -1394,12 +1599,11 @@ window.FixFlow = window.FixFlow || {};
         if (rows.length > 0) {
           if (!state.featureFlags) state.featureFlags = {};
           rows.forEach((row) => {
-            const k = row.key || row.id;
-            if (k) state.featureFlags[k] = rowToFlagEntry(row, state.featureFlags[k]);
+            if (row.key) state.featureFlags[row.key] = rowToFlagEntry(row, state.featureFlags[row.key] || seed.featureFlags[row.key]);
           });
           anyChanged = true;
         } else {
-          const seedRows = Object.entries(seed.featureFlags).map(([k, f]) => flagEntryToRow(k, f));
+          const seedRows = Object.entries(seed.featureFlags).map(([k, f]) => flagEntryToRow(k, f, 'Seed'));
           await seedTableIfEmpty(sb, 'feature_flags', seedRows, 'key');
         }
       } else if (flagsRes.status === 'fulfilled' && flagsRes.value.error) {
@@ -1410,10 +1614,11 @@ window.FixFlow = window.FixFlow || {};
       if (bookingsRes.status === 'fulfilled' && !bookingsRes.value.error) {
         const rows = bookingsRes.value.data || [];
         if (rows.length > 0) {
-          state.bookings = rows;
+          const byId = new Map((state.bookings || []).map((b) => [b.id, b]));
+          state.bookings = rows.map((row) => rowToBooking(row, byId.get(row.id) || null));
           anyChanged = true;
         } else {
-          await seedTableIfEmpty(sb, 'bookings', seed.bookings, 'id');
+          await seedTableIfEmpty(sb, 'bookings', seed.bookings.map(bookingToRow), 'id');
         }
       } else if (bookingsRes.status === 'fulfilled' && bookingsRes.value.error) {
         console.warn('FixFlow Supabase bookings fetch failed:', bookingsRes.value.error.message);
@@ -1423,10 +1628,11 @@ window.FixFlow = window.FixFlow || {};
       if (ticketsRes.status === 'fulfilled' && !ticketsRes.value.error) {
         const rows = ticketsRes.value.data || [];
         if (rows.length > 0) {
-          state.tickets = rows;
+          const byId = new Map((state.tickets || []).map((t) => [t.id, t]));
+          state.tickets = rows.map((row) => rowToTicket(row, byId.get(row.id) || null));
           anyChanged = true;
         } else {
-          await seedTableIfEmpty(sb, 'tickets', seed.tickets, 'id');
+          await seedTableIfEmpty(sb, 'tickets', seed.tickets.map(ticketToRow), 'id');
         }
       } else if (ticketsRes.status === 'fulfilled' && ticketsRes.value.error) {
         console.warn('FixFlow Supabase tickets fetch failed:', ticketsRes.value.error.message);
@@ -1437,30 +1643,70 @@ window.FixFlow = window.FixFlow || {};
         const rows = messagesRes.value.data || [];
         if (rows.length > 0) {
           const bookingMsgs = [];
-          const threadMsgs = {};
+          const teamMsgs = {};
           rows.forEach((row) => {
-            const bid = String(row.bookingId || '');
-            if (bid.startsWith('thread:')) {
-              const tid = bid.slice('thread:'.length);
-              if (!threadMsgs[tid]) threadMsgs[tid] = [];
-              threadMsgs[tid].push({
+            if (row.channel_type === 'team') {
+              const tid = String(row.ref_id || '');
+              if (!tid) return;
+              if (!teamMsgs[tid]) teamMsgs[tid] = [];
+              teamMsgs[tid].push({
                 id: row.id,
-                senderRole: row.senderRole,
-                senderName: row.senderName,
-                text: row.text,
-                timestamp: row.timestamp,
+                senderRole: row.sender_role,
+                senderName: row.sender_name,
+                text: row.body ?? '',
+                timestamp: row.created_at,
               });
-            } else if (!bid.startsWith('ticket:')) {
-              bookingMsgs.push(row);
+            } else if (row.channel_type === 'ticket') {
+              mergeIncomingMessage(row);
+            } else {
+              bookingMsgs.push({
+                id: row.id,
+                bookingId: row.ref_id,
+                senderRole: row.sender_role,
+                senderName: row.sender_name,
+                text: row.body ?? '',
+                timestamp: row.created_at,
+              });
             }
           });
           state.messages = bookingMsgs;
-          if (Object.keys(threadMsgs).length > 0) {
-            state.internalMessages = { ...(state.internalMessages || {}), ...threadMsgs };
+          if (Object.keys(teamMsgs).length > 0) {
+            state.internalMessages = { ...(state.internalMessages || {}), ...teamMsgs };
           }
           anyChanged = true;
         } else {
-          await seedTableIfEmpty(sb, 'messages', seed.messages, 'id');
+          const seedMsgRows = [];
+          (seed.messages || []).forEach((m) => {
+            seedMsgRows.push(
+              messageToRow({
+                id: m.id,
+                channelType: 'booking',
+                refId: m.bookingId,
+                senderName: m.senderName,
+                senderRole: m.senderRole,
+                receiverRole: m.senderRole === 'technician' ? 'client' : 'technician',
+                body: m.text,
+                createdAt: m.timestamp,
+              })
+            );
+          });
+          Object.entries(seed.internalMessages || {}).forEach(([tid, list]) => {
+            (list || []).forEach((m) => {
+              seedMsgRows.push(
+                messageToRow({
+                  id: m.id,
+                  channelType: 'team',
+                  refId: tid,
+                  senderName: m.senderName,
+                  senderRole: m.senderRole,
+                  receiverRole: inferTeamReceiverRole(tid, m.senderRole),
+                  body: m.text,
+                  createdAt: m.timestamp,
+                })
+              );
+            });
+          });
+          await seedTableIfEmpty(sb, 'messages', seedMsgRows, 'id');
         }
       } else if (messagesRes.status === 'fulfilled' && messagesRes.value.error) {
         console.warn('FixFlow Supabase messages fetch failed:', messagesRes.value.error.message);
@@ -1470,10 +1716,11 @@ window.FixFlow = window.FixFlow || {};
       if (logsRes.status === 'fulfilled' && !logsRes.value.error) {
         const rows = logsRes.value.data || [];
         if (rows.length > 0) {
-          state.auditLogs = rows.slice(0, MAX_AUDIT_LOGS);
+          const byId = new Map((state.auditLogs || []).map((l) => [l.id, l]));
+          state.auditLogs = rows.slice(0, MAX_AUDIT_LOGS).map((row) => rowToAuditLog(row, byId.get(row.id) || null));
           anyChanged = true;
         } else {
-          await seedTableIfEmpty(sb, 'audit_logs', seed.auditLogs, 'id');
+          await seedTableIfEmpty(sb, 'audit_logs', seed.auditLogs.map(auditLogToRow), 'id');
         }
       } else if (logsRes.status === 'fulfilled' && logsRes.value.error) {
         console.warn('FixFlow Supabase audit_logs fetch failed:', logsRes.value.error.message);
@@ -1915,7 +2162,16 @@ window.FixFlow = window.FixFlow || {};
         details: `Sent message on ${bookingId}: "${clean.slice(0, 60)}"`,
         level: 'info',
       });
-      insertMessageRemote(msg);
+      insertMessageRemote({
+        id: msg.id,
+        channelType: 'booking',
+        refId: bookingId,
+        senderName: msg.senderName,
+        senderRole: msg.senderRole,
+        receiverRole: msg.senderRole === 'technician' ? 'client' : 'technician',
+        body: msg.text,
+        createdAt: msg.timestamp,
+      });
       saveState(true);
       return msg;
     },
@@ -1978,11 +2234,13 @@ window.FixFlow = window.FixFlow || {};
       upsertTicketRemote(t);
       insertMessageRemote({
         id: Utils.generateId('MSG'),
-        bookingId: `ticket:${t.id}`,
-        senderRole: reply.senderRole,
+        channelType: 'ticket',
+        refId: t.id,
         senderName: reply.senderName,
-        text: reply.text,
-        timestamp: reply.timestamp,
+        senderRole: reply.senderRole,
+        receiverRole: t.sourceRole || 'client',
+        body: reply.text,
+        createdAt: reply.timestamp,
       });
       saveState(true);
       return reply;
@@ -2049,11 +2307,13 @@ window.FixFlow = window.FixFlow || {};
       upsertTicketRemote(t);
       insertMessageRemote({
         id: Utils.generateId('MSG'),
-        bookingId: `ticket:${t.id}`,
-        senderRole: devReply.senderRole,
+        channelType: 'ticket',
+        refId: t.id,
         senderName: devReply.senderName,
-        text: devReply.text,
-        timestamp: devReply.timestamp,
+        senderRole: devReply.senderRole,
+        receiverRole: t.sourceRole || 'support',
+        body: devReply.text,
+        createdAt: devReply.timestamp,
       });
       saveState(true);
       return t;
@@ -2085,7 +2345,7 @@ window.FixFlow = window.FixFlow || {};
         details: 'All 4 runtime feature flags reset to defaults.',
         level: 'info',
       });
-      Object.entries(state.featureFlags).forEach(([k, f]) => upsertFeatureFlagRemote(k, f));
+      Object.entries(state.featureFlags).forEach(([k, f]) => upsertFeatureFlagRemote(k, f, user?.name || 'Developer'));
       saveState(true);
     },
 
@@ -2305,7 +2565,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Feature flag "${flag.label}" (${flagKey}) flipped to ${flag.enabled ? 'ENABLED' : 'DISABLED'}.`,
         level: flagKey === 'maintenanceMode' && flag.enabled ? 'warning' : 'info',
       });
-      upsertFeatureFlagRemote(flagKey, flag);
+      upsertFeatureFlagRemote(flagKey, flag, actorUser?.name || 'Developer');
       saveState(true);
       return flag;
     },
@@ -2321,7 +2581,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Updated Promo Banner copy: "${state.featureFlags.promoBanner.message}"`,
         level: 'info',
       });
-      upsertFeatureFlagRemote('promoBanner', state.featureFlags.promoBanner);
+      upsertFeatureFlagRemote('promoBanner', state.featureFlags.promoBanner, actorUser?.name || 'Developer');
       saveState(true);
     },
 
@@ -2474,11 +2734,13 @@ window.FixFlow = window.FixFlow || {};
       });
       insertMessageRemote({
         id: msg.id,
-        bookingId: `thread:${threadId}`,
-        senderRole: msg.senderRole,
+        channelType: 'team',
+        refId: threadId,
         senderName: msg.senderName,
-        text: msg.text,
-        timestamp: msg.timestamp,
+        senderRole: msg.senderRole,
+        receiverRole: inferTeamReceiverRole(threadId, msg.senderRole),
+        body: msg.text,
+        createdAt: msg.timestamp,
       });
       saveState(true);
       return msg;
