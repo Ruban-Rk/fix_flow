@@ -3,6 +3,7 @@
  * Separate Tech Sign-In (FF-TECH-XXXX), Company Staff Portal & Role Switcher Badge
  */
 window.FixFlow = window.FixFlow || {};
+window.FixFlow.TECH_ID_MAILER_URL = 'https://gfyftihbxuhrkrhhstxd.supabase.co/functions/v1/send-tech-id';
 
 (function () {
   'use strict';
@@ -210,6 +211,38 @@ window.FixFlow = window.FixFlow || {};
       okBox.textContent = success;
       okBox.classList.toggle('hidden', !success);
     }
+  }
+
+  async function sendTechIdEmail({ email, techCode, name }) {
+    // 1) Custom JS mailer hook (e.g. EmailJS / Resend wrapper)
+    if (typeof window.FixFlow.sendTechIdEmail === 'function') {
+      try {
+        const res = await window.FixFlow.sendTechIdEmail({ email, techCode, name });
+        if (res && res.ok !== false) return { sent: true, via: 'custom-hook' };
+        return { sent: false, error: res?.error || 'Custom mailer rejected request.' };
+      } catch (err) {
+        return { sent: false, error: err?.message || 'Custom mailer failed.' };
+      }
+    }
+
+    // 2) Configured Edge Function / webhook endpoint URL
+    const mailerUrl = window.FixFlow.TECH_ID_MAILER_URL;
+    if (mailerUrl && typeof fetch === 'function') {
+      try {
+        const resp = await fetch(mailerUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, techCode, name }),
+        });
+        if (resp.ok) return { sent: true, via: 'webhook' };
+        return { sent: false, error: `Mailer endpoint returned HTTP ${resp.status}.` };
+      } catch (err) {
+        return { sent: false, error: err?.message || 'Unable to reach mailer endpoint.' };
+      }
+    }
+
+    // 3) No mailer configured yet — return hook info cleanly without breaking
+    return { sent: false, unconfigured: true };
   }
 
   async function trySupabaseSignIn(email, password) {
@@ -1200,6 +1233,100 @@ window.FixFlow = window.FixFlow || {};
       App.showToast('Password reset email sent!', 'success');
     },
 
+    async handleTechForgotIdSubmit(ev) {
+      ev.preventDefault();
+      if (isSubmitting) return;
+      const { State, App } = window.FixFlow;
+      const email = normalizeEmail(document.getElementById('tech-forgot-id-email')?.value);
+      const password = document.getElementById('tech-forgot-id-password')?.value || '';
+
+      if (!email || !email.includes('@') || !password) {
+        setStatusMessage({ error: 'Enter both your registered email address and password.' });
+        return;
+      }
+
+      isSubmitting = true;
+
+      // (a) Verify a technician account exists for this email
+      const account = await findRegisteredAccount(email, 'technician');
+      if (!account) {
+        isSubmitting = false;
+        setStatusMessage({ error: 'No technician account found with that email address.' });
+        App.showToast('No technician account found.', 'warning');
+        return;
+      }
+
+      // (b) Verify password matches this specific technician account
+      let passwordValid = false;
+      let sbUser = null;
+      const sb = getSupabase();
+      if (sb?.auth && typeof sb.auth.signInWithPassword === 'function') {
+        sbUser = await trySupabaseSignIn(email, password);
+        if (sbUser) {
+          const sbRole = sbUser.user_metadata?.role;
+          if (!sbRole || sbRole === 'technician' || account.id === sbUser.id) {
+            passwordValid = true;
+          }
+        }
+      }
+      if (!passwordValid) {
+        const localUser = (State.get().users || []).find(
+          (u) => normalizeEmail(u.email) === email && u.role === 'technician'
+        );
+        if (localUser && localUser.password && localUser.password === password) {
+          passwordValid = true;
+        }
+      }
+
+      if (!passwordValid) {
+        isSubmitting = false;
+        setStatusMessage({ error: 'Incorrect password for this technician account.' });
+        App.showToast('Incorrect password.', 'error');
+        return;
+      }
+
+      // (c) Resolve technician_id and deliver via email helper
+      const techCode = getTechCodeForUser(account) || getTechCodeForUser(sbUser);
+      if (!techCode) {
+        isSubmitting = false;
+        setStatusMessage({ error: 'No Technician ID is linked to this account yet. Contact Support.' });
+        return;
+      }
+
+      const mailRes = await sendTechIdEmail({
+        email,
+        techCode,
+        name: account.name || 'Technician',
+      });
+      isSubmitting = false;
+
+      State.recordEvent({
+        role: 'technician',
+        actor: account.name || email,
+        category: 'AUTH',
+        action: 'TECH_ID_RECOVERY',
+        details: `Verified credentials & processed Technician ID recovery (${techCode}) for ${email}.`,
+        level: 'info',
+      });
+
+      if (mailRes.sent) {
+        setStatusMessage({
+          success: `Your Technician ID has been sent to ${email}. Please check your inbox.`,
+        });
+        App.showToast('Technician ID sent to your email!', 'success');
+      } else if (mailRes.unconfigured) {
+        setStatusMessage({
+          success: `Verified! Email delivery hook ready for ${email} (configure window.FixFlow.TECH_ID_MAILER_URL or window.FixFlow.sendTechIdEmail for live Edge Function / EmailJS dispatch).`,
+        });
+        App.showToast('Credentials verified — mailer hook ready.', 'info');
+      } else {
+        setStatusMessage({
+          error: mailRes.error || 'Verified, but unable to send the email right now.',
+        });
+        App.showToast('Email delivery failed.', 'warning');
+      }
+    },
+
     async handleClientSignupSubmit(ev) {
       ev.preventDefault();
       const { State, App } = window.FixFlow;
@@ -1980,6 +2107,7 @@ window.FixFlow = window.FixFlow || {};
         'tech-login': 'Technician Sign In',
         forgot: 'Reset your password',
         'tech-forgot': 'Technician Password Reset',
+        'tech-forgot-id': 'Recover Technician ID',
         'tech-created': 'Application Submitted!',
         signup: signupRole === 'technician' ? 'Join as a FixFlow Pro' : 'Create Client Account',
       };
@@ -1988,6 +2116,7 @@ window.FixFlow = window.FixFlow || {};
         'tech-login': 'Enter your Technician ID, email, and password.',
         forgot: 'We will verify your account and send a reset link.',
         'tech-forgot': 'Verify both Technician ID and email to reset.',
+        'tech-forgot-id': 'Verify your email and password to receive your ID.',
         'tech-created': 'Save your unique Technician ID for future logins.',
         signup: signupRole === 'technician' ? '3-step KYC & skill verification onboarding.' : 'Book trusted home professionals in seconds.',
       };
@@ -2152,7 +2281,10 @@ window.FixFlow = window.FixFlow || {};
                     ? `
                 <form onsubmit="FixFlow.Auth.handleTechLoginSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5">
                   <div>
-                    <label for="tech-login-code" class="block text-xs font-semibold text-white/90 mb-1.5">Technician ID</label>
+                    <div class="flex items-center justify-between mb-1.5">
+                      <label for="tech-login-code" class="block text-xs font-semibold text-white/90">Technician ID</label>
+                      <button type="button" onclick="FixFlow.Auth.setTab('tech-forgot-id')" class="text-[11px] font-semibold text-emerald-200 hover:text-white transition">Forgot Technician ID?</button>
+                    </div>
                     <div class="relative">
                       <i data-lucide="badge-check" class="w-4 h-4 text-emerald-300/80 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                       <input
@@ -2231,6 +2363,30 @@ window.FixFlow = window.FixFlow || {};
                     <input id="tech-forgot-email" type="email" required placeholder="tech@fixflow.in" class="auth-input w-full px-3.5 py-2.5 rounded-xl text-sm" />
                   </div>
                   <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white font-bold text-sm">Send Reset Link</button>
+                  <button type="button" onclick="FixFlow.Auth.setTab('tech-login')" class="w-full py-1.5 text-xs font-semibold text-white/80 hover:text-white transition">← Back to Tech Sign In</button>
+                </form>
+              `
+                        : authTab === 'tech-forgot-id'
+                          ? `
+                <form onsubmit="FixFlow.Auth.handleTechForgotIdSubmit(event)" class="auth-glass-card rounded-2xl p-5 space-y-3.5">
+                  <div>
+                    <label for="tech-forgot-id-email" class="block text-xs font-semibold text-white/90 mb-1.5">Registered Technician Email</label>
+                    <div class="relative">
+                      <i data-lucide="mail" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                      <input id="tech-forgot-id-email" type="email" required placeholder="tech@fixflow.in" class="auth-input w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm" />
+                    </div>
+                  </div>
+                  <div>
+                    <label for="tech-forgot-id-password" class="block text-xs font-semibold text-white/90 mb-1.5">Password</label>
+                    <div class="relative">
+                      <i data-lucide="key-round" class="w-4 h-4 text-white/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                      <input id="tech-forgot-id-password" type="${showPassword ? 'text' : 'password'}" required placeholder="Enter password" class="auth-input w-full pl-10 pr-10 py-2.5 rounded-xl text-sm" />
+                      <button type="button" id="toggle-tech-id-pwd-btn" onclick="FixFlow.Auth.togglePassword('tech-forgot-id-password','toggle-tech-id-pwd-btn')" class="absolute right-3 top-1/2 -translate-y-1/2 text-white/60 hover:text-white transition">
+                        <i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
+                      </button>
+                    </div>
+                  </div>
+                  <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-bold text-sm transition shadow-md">Send Technician ID</button>
                   <button type="button" onclick="FixFlow.Auth.setTab('tech-login')" class="w-full py-1.5 text-xs font-semibold text-white/80 hover:text-white transition">← Back to Tech Sign In</button>
                 </form>
               `
