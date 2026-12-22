@@ -1144,6 +1144,355 @@ window.FixFlow = window.FixFlow || {};
 
   let state = loadState();
   const listeners = new Set();
+  let realtimeChannel = null;
+  let supabaseSyncStarted = false;
+
+  // --- Supabase Cloud Sync & Realtime Layer ---
+  function getSupabase() {
+    return window.FixFlow && window.FixFlow.supabase ? window.FixFlow.supabase : null;
+  }
+
+  function flagEntryToRow(key, flag) {
+    return {
+      key,
+      enabled: Boolean(flag?.enabled),
+      label: flag?.label || key,
+      description: flag?.description || '',
+      message: flag?.message ?? null,
+      style: flag?.style || 'dev',
+    };
+  }
+
+  function rowToFlagEntry(row, existing) {
+    return {
+      ...(existing || {}),
+      enabled: Boolean(row.enabled),
+      label: row.label || existing?.label || row.key,
+      description: row.description ?? existing?.description ?? '',
+      ...(row.message !== undefined && row.message !== null ? { message: row.message } : existing?.message ? { message: existing.message } : {}),
+      style: row.style || existing?.style || 'dev',
+    };
+  }
+
+  function upsertBookingRemote(booking) {
+    const sb = getSupabase();
+    if (!sb || !booking || !booking.id) return;
+    sb.from('bookings')
+      .upsert(booking, { onConflict: 'id' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase bookings upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase bookings upsert error:', err));
+  }
+
+  function upsertTicketRemote(ticket) {
+    const sb = getSupabase();
+    if (!sb || !ticket || !ticket.id) return;
+    sb.from('tickets')
+      .upsert(ticket, { onConflict: 'id' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase tickets upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase tickets upsert error:', err));
+  }
+
+  function insertMessageRemote(msg) {
+    const sb = getSupabase();
+    if (!sb || !msg || !msg.id) return;
+    sb.from('messages')
+      .insert(msg)
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase messages insert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase messages insert error:', err));
+  }
+
+  function upsertFeatureFlagRemote(key, flag) {
+    const sb = getSupabase();
+    if (!sb || !key || !flag) return;
+    sb.from('feature_flags')
+      .upsert(flagEntryToRow(key, flag), { onConflict: 'key' })
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase feature_flags upsert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase feature_flags upsert error:', err));
+  }
+
+  function insertAuditLogRemote(entry) {
+    const sb = getSupabase();
+    if (!sb || !entry || !entry.id) return;
+    sb.from('audit_logs')
+      .insert(entry)
+      .then(({ error }) => {
+        if (error) console.warn('FixFlow Supabase audit_logs insert failed:', error.message);
+      })
+      .catch((err) => console.warn('FixFlow Supabase audit_logs insert error:', err));
+  }
+
+  async function seedTableIfEmpty(sb, table, rows, conflictKey) {
+    if (!rows || !rows.length) return;
+    try {
+      const { error } = conflictKey
+        ? await sb.from(table).upsert(rows, { onConflict: conflictKey })
+        : await sb.from(table).insert(rows);
+      if (error) console.warn(`FixFlow Supabase seed failed for ${table}:`, error.message);
+    } catch (err) {
+      console.warn(`FixFlow Supabase seed error for ${table}:`, err);
+    }
+  }
+
+  function mergeIncomingMessage(row) {
+    if (!row || !row.id) return false;
+    const bid = String(row.bookingId || '');
+    if (bid.startsWith('thread:')) {
+      const threadId = bid.slice('thread:'.length);
+      if (!state.internalMessages) state.internalMessages = {};
+      if (!Array.isArray(state.internalMessages[threadId])) state.internalMessages[threadId] = [];
+      if (state.internalMessages[threadId].some((m) => m.id === row.id)) return false;
+      state.internalMessages[threadId].push({
+        id: row.id,
+        senderRole: row.senderRole,
+        senderName: row.senderName,
+        text: row.text,
+        timestamp: row.timestamp,
+      });
+      return true;
+    }
+    if (bid.startsWith('ticket:')) {
+      // Ticket replies are stored on the ticket row; avoid duplicating into booking chat.
+      return false;
+    }
+    if (!Array.isArray(state.messages)) state.messages = [];
+    if (state.messages.some((m) => m.id === row.id)) return false;
+    state.messages.push(row);
+    return true;
+  }
+
+  function handleRealtimeChange(table, payload) {
+    const eventType = payload?.eventType;
+    const row = payload?.new;
+    const oldRow = payload?.old;
+    let changed = false;
+
+    if (table === 'bookings') {
+      if (eventType === 'DELETE' && oldRow?.id) {
+        const idx = state.bookings.findIndex((b) => b.id === oldRow.id);
+        if (idx !== -1) {
+          state.bookings.splice(idx, 1);
+          changed = true;
+        }
+      } else if (row?.id) {
+        const idx = state.bookings.findIndex((b) => b.id === row.id);
+        if (idx !== -1) state.bookings[idx] = { ...state.bookings[idx], ...row };
+        else state.bookings.unshift(row);
+        changed = true;
+      }
+    } else if (table === 'tickets') {
+      if (!Array.isArray(state.tickets)) state.tickets = [];
+      if (eventType === 'DELETE' && oldRow?.id) {
+        const idx = state.tickets.findIndex((t) => t.id === oldRow.id);
+        if (idx !== -1) {
+          state.tickets.splice(idx, 1);
+          changed = true;
+        }
+      } else if (row?.id) {
+        const idx = state.tickets.findIndex((t) => t.id === row.id);
+        if (idx !== -1) state.tickets[idx] = { ...state.tickets[idx], ...row };
+        else state.tickets.unshift(row);
+        changed = true;
+      }
+    } else if (table === 'messages') {
+      if (eventType === 'DELETE' && oldRow?.id) {
+        if (Array.isArray(state.messages)) {
+          const idx = state.messages.findIndex((m) => m.id === oldRow.id);
+          if (idx !== -1) {
+            state.messages.splice(idx, 1);
+            changed = true;
+          }
+        }
+      } else if (row?.id) {
+        changed = mergeIncomingMessage(row);
+      }
+    } else if (table === 'feature_flags') {
+      const flagKey = row?.key || row?.id;
+      if (eventType === 'DELETE' && (oldRow?.key || oldRow?.id)) {
+        const delKey = oldRow.key || oldRow.id;
+        if (state.featureFlags?.[delKey]) {
+          delete state.featureFlags[delKey];
+          changed = true;
+        }
+      } else if (flagKey) {
+        if (!state.featureFlags) state.featureFlags = {};
+        state.featureFlags[flagKey] = rowToFlagEntry(row, state.featureFlags[flagKey]);
+        changed = true;
+      }
+    } else if (table === 'audit_logs') {
+      if (!Array.isArray(state.auditLogs)) state.auditLogs = [];
+      if (eventType === 'DELETE' && oldRow?.id) {
+        const idx = state.auditLogs.findIndex((l) => l.id === oldRow.id);
+        if (idx !== -1) {
+          state.auditLogs.splice(idx, 1);
+          changed = true;
+        }
+      } else if (row?.id) {
+        if (!state.auditLogs.some((l) => l.id === row.id)) {
+          state.auditLogs.unshift(row);
+          if (state.auditLogs.length > MAX_AUDIT_LOGS) {
+            state.auditLogs = state.auditLogs.slice(0, MAX_AUDIT_LOGS);
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      saveState(true);
+    }
+  }
+
+  function subscribeRealtime() {
+    const sb = getSupabase();
+    if (!sb || typeof sb.channel !== 'function' || realtimeChannel) return;
+    try {
+      const tables = ['bookings', 'tickets', 'messages', 'feature_flags', 'audit_logs'];
+      let channel = sb.channel('fixflow-realtime');
+      tables.forEach((table) => {
+        channel = channel.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table },
+          (payload) => handleRealtimeChange(table, payload)
+        );
+      });
+      realtimeChannel = channel.subscribe((status) => {
+        if (status === 'CHANNEL_ERROR') {
+          console.warn('FixFlow Supabase realtime channel error; falling back to local cache.');
+        }
+      });
+    } catch (err) {
+      console.warn('FixFlow Supabase realtime subscription failed:', err);
+    }
+  }
+
+  async function syncFromSupabase() {
+    const sb = getSupabase();
+    if (!sb) return;
+    const seed = createSeedState();
+    let anyChanged = false;
+
+    try {
+      const [flagsRes, bookingsRes, ticketsRes, messagesRes, logsRes] = await Promise.allSettled([
+        sb.from('feature_flags').select('*'),
+        sb.from('bookings').select('*').order('createdAt', { ascending: false }),
+        sb.from('tickets').select('*').order('createdAt', { ascending: false }),
+        sb.from('messages').select('*').order('timestamp', { ascending: true }),
+        sb.from('audit_logs').select('*').order('timestamp', { ascending: false }).limit(MAX_AUDIT_LOGS),
+      ]);
+
+      // feature_flags
+      if (flagsRes.status === 'fulfilled' && !flagsRes.value.error) {
+        const rows = flagsRes.value.data || [];
+        if (rows.length > 0) {
+          if (!state.featureFlags) state.featureFlags = {};
+          rows.forEach((row) => {
+            const k = row.key || row.id;
+            if (k) state.featureFlags[k] = rowToFlagEntry(row, state.featureFlags[k]);
+          });
+          anyChanged = true;
+        } else {
+          const seedRows = Object.entries(seed.featureFlags).map(([k, f]) => flagEntryToRow(k, f));
+          await seedTableIfEmpty(sb, 'feature_flags', seedRows, 'key');
+        }
+      } else if (flagsRes.status === 'fulfilled' && flagsRes.value.error) {
+        console.warn('FixFlow Supabase feature_flags fetch failed:', flagsRes.value.error.message);
+      }
+
+      // bookings
+      if (bookingsRes.status === 'fulfilled' && !bookingsRes.value.error) {
+        const rows = bookingsRes.value.data || [];
+        if (rows.length > 0) {
+          state.bookings = rows;
+          anyChanged = true;
+        } else {
+          await seedTableIfEmpty(sb, 'bookings', seed.bookings, 'id');
+        }
+      } else if (bookingsRes.status === 'fulfilled' && bookingsRes.value.error) {
+        console.warn('FixFlow Supabase bookings fetch failed:', bookingsRes.value.error.message);
+      }
+
+      // tickets
+      if (ticketsRes.status === 'fulfilled' && !ticketsRes.value.error) {
+        const rows = ticketsRes.value.data || [];
+        if (rows.length > 0) {
+          state.tickets = rows;
+          anyChanged = true;
+        } else {
+          await seedTableIfEmpty(sb, 'tickets', seed.tickets, 'id');
+        }
+      } else if (ticketsRes.status === 'fulfilled' && ticketsRes.value.error) {
+        console.warn('FixFlow Supabase tickets fetch failed:', ticketsRes.value.error.message);
+      }
+
+      // messages
+      if (messagesRes.status === 'fulfilled' && !messagesRes.value.error) {
+        const rows = messagesRes.value.data || [];
+        if (rows.length > 0) {
+          const bookingMsgs = [];
+          const threadMsgs = {};
+          rows.forEach((row) => {
+            const bid = String(row.bookingId || '');
+            if (bid.startsWith('thread:')) {
+              const tid = bid.slice('thread:'.length);
+              if (!threadMsgs[tid]) threadMsgs[tid] = [];
+              threadMsgs[tid].push({
+                id: row.id,
+                senderRole: row.senderRole,
+                senderName: row.senderName,
+                text: row.text,
+                timestamp: row.timestamp,
+              });
+            } else if (!bid.startsWith('ticket:')) {
+              bookingMsgs.push(row);
+            }
+          });
+          state.messages = bookingMsgs;
+          if (Object.keys(threadMsgs).length > 0) {
+            state.internalMessages = { ...(state.internalMessages || {}), ...threadMsgs };
+          }
+          anyChanged = true;
+        } else {
+          await seedTableIfEmpty(sb, 'messages', seed.messages, 'id');
+        }
+      } else if (messagesRes.status === 'fulfilled' && messagesRes.value.error) {
+        console.warn('FixFlow Supabase messages fetch failed:', messagesRes.value.error.message);
+      }
+
+      // audit_logs
+      if (logsRes.status === 'fulfilled' && !logsRes.value.error) {
+        const rows = logsRes.value.data || [];
+        if (rows.length > 0) {
+          state.auditLogs = rows.slice(0, MAX_AUDIT_LOGS);
+          anyChanged = true;
+        } else {
+          await seedTableIfEmpty(sb, 'audit_logs', seed.auditLogs, 'id');
+        }
+      } else if (logsRes.status === 'fulfilled' && logsRes.value.error) {
+        console.warn('FixFlow Supabase audit_logs fetch failed:', logsRes.value.error.message);
+      }
+
+      if (anyChanged) {
+        saveState(true);
+      }
+    } catch (err) {
+      console.warn('FixFlow Supabase initial sync failed; using localStorage cache:', err);
+    }
+  }
+
+  function initSupabaseSync() {
+    if (supabaseSyncStarted) return;
+    supabaseSyncStarted = true;
+    syncFromSupabase();
+    subscribeRealtime();
+  }
 
   function loadState() {
     try {
@@ -1232,6 +1581,7 @@ window.FixFlow = window.FixFlow || {};
     if (state.auditLogs.length > MAX_AUDIT_LOGS) {
       state.auditLogs = state.auditLogs.slice(0, MAX_AUDIT_LOGS);
     }
+    insertAuditLogRemote(entry);
     return entry;
   }
 
@@ -1423,6 +1773,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Created ${booking.id} (${items.map((i) => i.name).join(', ')}) — ${Utils.formatINR(total)}${discount ? ' [FIRST100 applied]' : ''}${surgeOn ? ' [+15% surge]' : ''}.`,
         level: 'success',
       });
+      upsertBookingRemote(booking);
       saveState(true);
       return { ok: true, booking };
     },
@@ -1443,6 +1794,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Cancelled booking ${b.id} (${b.items.map((i) => i.name).join(', ')}).`,
         level: 'warning',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b };
     },
@@ -1480,6 +1832,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Rated ${b.id} ${rating}/5 stars: "${b.review.comment}"`,
         level: 'success',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b };
     },
@@ -1505,6 +1858,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Assigned ${tech.name} to ${b.id} (${b.scheduledDate} · ${b.timeSlot}).`,
         level: 'info',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b, tech };
     },
@@ -1530,6 +1884,7 @@ window.FixFlow = window.FixFlow || {};
         details: `${tech.name} self-accepted open booking ${b.id} (${b.distanceKm || 1.8} km away) — payout ${Utils.formatINR(Math.round(b.total * 0.75))}.`,
         level: 'success',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b, tech };
     },
@@ -1560,6 +1915,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Sent message on ${bookingId}: "${clean.slice(0, 60)}"`,
         level: 'info',
       });
+      insertMessageRemote(msg);
       saveState(true);
       return msg;
     },
@@ -1593,6 +1949,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Submitted ${ticket.id} [${ticket.category}/${ticket.priority}]${ticket.bookingId ? ` for ${ticket.bookingId}` : ''}: "${ticket.subject}"`,
         level: ticket.priority === 'High' || escalateToDev ? 'warning' : 'info',
       });
+      upsertTicketRemote(ticket);
       saveState(true);
       return ticket;
     },
@@ -1618,6 +1975,15 @@ window.FixFlow = window.FixFlow || {};
         details: `Replied on ${t.id}: "${clean.slice(0, 60)}"`,
         level: 'info',
       });
+      upsertTicketRemote(t);
+      insertMessageRemote({
+        id: Utils.generateId('MSG'),
+        bookingId: `ticket:${t.id}`,
+        senderRole: reply.senderRole,
+        senderName: reply.senderName,
+        text: reply.text,
+        timestamp: reply.timestamp,
+      });
       saveState(true);
       return reply;
     },
@@ -1635,6 +2001,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Marked ${t.id} as ${status}.`,
         level: status === 'Resolved' ? 'success' : 'info',
       });
+      upsertTicketRemote(t);
       saveState(true);
       return t;
     },
@@ -1653,6 +2020,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Escalated ticket ${t.id} ("${t.subject}") to Developer Ops queue.`,
         level: 'warning',
       });
+      upsertTicketRemote(t);
       saveState(true);
       return t;
     },
@@ -1663,12 +2031,13 @@ window.FixFlow = window.FixFlow || {};
       t.devFixed = true;
       t.status = 'Resolved';
       t.updatedAt = new Date().toISOString();
-      t.replies.push({
+      const devReply = {
         senderRole: 'developer',
         senderName: user?.name || 'Developer Ops',
         text: 'Root cause patched and verified in live store. Marking ticket Fixed / Closed.',
         timestamp: new Date().toISOString(),
-      });
+      };
+      t.replies.push(devReply);
       logEvent({
         role: 'developer',
         actor: user?.name || 'Developer Ops',
@@ -1676,6 +2045,15 @@ window.FixFlow = window.FixFlow || {};
         action: 'DEV_TICKET_FIXED',
         details: `Fixed & closed escalated ticket ${t.id} ("${t.subject}").`,
         level: 'success',
+      });
+      upsertTicketRemote(t);
+      insertMessageRemote({
+        id: Utils.generateId('MSG'),
+        bookingId: `ticket:${t.id}`,
+        senderRole: devReply.senderRole,
+        senderName: devReply.senderName,
+        text: devReply.text,
+        timestamp: devReply.timestamp,
       });
       saveState(true);
       return t;
@@ -1707,6 +2085,7 @@ window.FixFlow = window.FixFlow || {};
         details: 'All 4 runtime feature flags reset to defaults.',
         level: 'info',
       });
+      Object.entries(state.featureFlags).forEach(([k, f]) => upsertFeatureFlagRemote(k, f));
       saveState(true);
     },
 
@@ -1832,6 +2211,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Accepted assigned job ${b.id} (${b.items.map((i) => i.name).join(', ')}).`,
         level: 'success',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b };
     },
@@ -1850,6 +2230,7 @@ window.FixFlow = window.FixFlow || {};
         details: `En route to ${b.clientName} for booking ${b.id}.`,
         level: 'info',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b };
     },
@@ -1882,6 +2263,7 @@ window.FixFlow = window.FixFlow || {};
         details: `OTP ${clean} verified for ${b.id}. Service started!`,
         level: 'success',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b };
     },
@@ -1905,6 +2287,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Completed ${b.id}. Payout credited (75%): ${Utils.formatINR(payout)}.`,
         level: 'success',
       });
+      upsertBookingRemote(b);
       saveState(true);
       return { ok: true, booking: b, payout };
     },
@@ -1922,6 +2305,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Feature flag "${flag.label}" (${flagKey}) flipped to ${flag.enabled ? 'ENABLED' : 'DISABLED'}.`,
         level: flagKey === 'maintenanceMode' && flag.enabled ? 'warning' : 'info',
       });
+      upsertFeatureFlagRemote(flagKey, flag);
       saveState(true);
       return flag;
     },
@@ -1937,6 +2321,7 @@ window.FixFlow = window.FixFlow || {};
         details: `Updated Promo Banner copy: "${state.featureFlags.promoBanner.message}"`,
         level: 'info',
       });
+      upsertFeatureFlagRemote('promoBanner', state.featureFlags.promoBanner);
       saveState(true);
     },
 
@@ -2087,6 +2472,14 @@ window.FixFlow = window.FixFlow || {};
         details: `Sent message in [${threadId}]: "${clean.slice(0, 55)}"`,
         level: 'info',
       });
+      insertMessageRemote({
+        id: msg.id,
+        bookingId: `thread:${threadId}`,
+        senderRole: msg.senderRole,
+        senderName: msg.senderName,
+        text: msg.text,
+        timestamp: msg.timestamp,
+      });
       saveState(true);
       return msg;
     },
@@ -2124,4 +2517,11 @@ window.FixFlow = window.FixFlow || {};
 
   window.FixFlow.Utils = Utils;
   window.FixFlow.State = State;
+
+  // Kick off live Supabase hydration & realtime subscription without blocking local UI boot
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initSupabaseSync);
+  } else {
+    initSupabaseSync();
+  }
 })();
